@@ -105,7 +105,7 @@ SPROUT_THREADS=2 python server/test_voice.py tests/tw.aiff tests/en.aiff
 先依 README 設定 Python 3.12、`MODEL_DIR`、`FONT_PATH` 與 `FONT_INDEX`，使用非 root 帳號執行 `python tools/verify-local.py`。需要可用的回送網路與可執行測試程式的暫存目錄。任一階段失敗就會停止並回傳非零狀態。
 
 1. 比對 Python 套件版本、本機雜湊紀錄與兩個模型目錄的 SHA-256。
-2. 執行 37 項測試，涵蓋安裝、配對後的 TLS 通訊、錯誤回覆、限流、對話到期及音訊重用。
+2. 執行 43 項測試，涵蓋安裝、配對後的 TLS 通訊、錯誤回覆、限流、對話到期、音訊重用及[社群版小智文字模組](xiaozhi.md)。
 3. 在臨時目錄執行 `server/test_voice.py` 的離線模式，驗證模擬 USB、中英文語音與字幕、重複回覆和錯誤處理。輸出只放在臨時目錄。需要保留試聽檔時可單獨執行首頁的語音測試。
 4. 執行 `server/verify_gateway.py`，啟動獨立的 `gateway.py` 程序。它使用臨時 HOME、配對資料及只含測試用 CLI 的 PATH。服務僅在 127.0.0.1 的隨機埠接受測試連線。程序結束後刪除臨時資料。
 
