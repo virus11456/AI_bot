@@ -60,6 +60,7 @@ def test():
             from replay_gateway import replay
             voice.ask=replay
             print('Offline replay of previously recorded GPT answers')
+        print('Inference threads', v.threads)
         for lang,file in zip(['tw','en'],sys.argv[1:3]):
             pcm=read_file(file)
             emotion,pages,result,elapsed=request(root,sock.getsockname(),pcm)
@@ -69,11 +70,14 @@ def test():
             if not live and lang=='en':assert 'molecules' in v.recognize(result).lower()
             sf.write('reply-'+lang+'.wav',np.frombuffer(result,dtype='<i2'),16000)
             print(lang,EMOTIONS[emotion],len(pages),'pages',len(result)/32000,'audio sec',round(elapsed,2),'latency',v.history[-1])
-        if live:return
-        for _ in range(2):
-            with connect(key) as s:
-                assert take(s,1)==b'R';push(s,bytes(16000));assert take(s,1)==b'E'
-        with connect(key) as s:assert take(s,1)==b'B'
-        print('PASS limit')
+            print('Stage seconds', {k: round(t, 3) for k, t in v.timings.items() if k != 'reused'})
+            if not live:
+                _,_,repeat,latency=request(root,sock.getsockname(),pcm)
+                assert v.timings['reused'] and repeat==result
+                print('PASS',lang,'repeat audio',round(latency,2),'seconds')
+        if sys.platform in ('linux', 'darwin'):
+            import resource
+            scale = 1024 if sys.platform=='linux' else 1024**2
+            print('Peak RSS MiB',round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/scale))
 original=voice.ask
 if __name__=='__main__':test()

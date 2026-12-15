@@ -48,6 +48,14 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual([p.size for p in pages], [(224, 96)] * 2)
         self.assertEqual(audio, b"\x01\x00" * 8000)
 
+    def test_minute_limit(self):
+        self.engine.respond.return_value = ("neutral", [b"\x01" * 2688], bytes(100))
+        for _ in range(6):
+            self.send()
+        with self.assertRaisesRegex(ValueError, "rate limited"):
+            self.send()
+        self.assertEqual(self.engine.respond.call_count, 6)
+
     def test_wrong_hostname(self):
         (self.root / "host").write_text("other.invalid")
         with self.assertRaises(ssl.SSLCertVerificationError):
