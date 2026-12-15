@@ -60,10 +60,25 @@ def test():
             from replay_gateway import replay
             voice.ask=replay
             print('Offline replay of previously recorded GPT answers')
-        print('Inference threads', v.threads)
+        print('Inference threads', v.threads, 'parallel TTS', v.tail_tts is not None)
         for lang,file in zip(['tw','en'],sys.argv[1:3]):
             pcm=read_file(file)
-            emotion,pages,result,elapsed=request(root,sock.getsockname(),pcm)
+            parts = '--parts' in sys.argv
+            early = []
+
+            def record_first(audio, seconds):
+                early.append((audio, seconds))
+
+            emotion,pages,result,elapsed=request(root,sock.getsockname(),pcm,
+                                                 on_first=record_first if parts else None)
+            if parts and not live:
+                assert len(early) == 1, 'Expected a pause in the fixed replay answer'
+            if early:
+                audio, first = early[0]
+                assert result.startswith(audio) and len(result) > len(audio)
+                duration = len(audio) / 32000
+                print(f'{lang} first={first:.2f}s first_audio={duration:.2f}s '
+                      f'estimated_gap={max(0, elapsed-first-duration):.2f}s')
             for i,img in enumerate(pages):
                 img.save('captions-'+lang+str(i)+'.png')
             assert len(result)>10000

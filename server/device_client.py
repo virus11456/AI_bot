@@ -37,23 +37,31 @@ def receive(sock, size, timeout):
     return bytes(data)
 
 
-def read_reply(sock):
+def read_reply(sock, on_first=None):
     status = receive(sock, 1, 57)
+    first = b""
+    if status == b"P" and on_first is not None:
+        size = int.from_bytes(receive(sock, 4, 5), "big")
+        if not 0 < size < 1120000 or size % 2:
+            raise ValueError("Invalid first segment")
+        first = receive(sock, size, 10)
+        on_first(first)
+        status = receive(sock, 1, 57)
     if status == b"E":
         raise ValueError("Gateway could not process the question")
     if status != b"A":
         raise ValueError("Unexpected response")
     emotion, count, size = struct.unpack("!BBI", receive(sock, 6, 5))
-    if emotion >= 21 or not 1 <= count <= 6 or not 0 < size <= 1120000 or size % 2:
+    if emotion >= 21 or not 1 <= count <= 6 or not 0 < size <= 1120000 - len(first) or size % 2:
         raise ValueError("Invalid reply dimensions")
     raw = receive(sock, count * 2688, 7)
     pages = [Image.frombytes("1", (224, 96), raw[i:i+2688]) for i in range(0, len(raw), 2688)]
     if any(not page.getbbox() for page in pages):
         raise ValueError("Blank caption page")
-    return emotion, pages, receive(sock, size, 42)
+    return emotion, pages, first + receive(sock, size, 42)
 
 
-def request(folder, address, pcm):
+def request(folder, address, pcm, *, on_first=None):
     hostname = (folder / "host").read_text().strip()
     key = bytes.fromhex((folder / "device.hex").read_text().strip())
     if not hostname or len(key) != 32:
@@ -65,7 +73,8 @@ def request(folder, address, pcm):
         hello = receive(sock, 36, 5.5)
         if hello[:4] != b"SP01":
             raise ValueError("Unexpected gateway protocol")
-        sock.sendall(hmac.digest(key, hello[4:], "sha256"))
+        challenge = hello[4:] if on_first is None else b"SP01-parts\0" + hello[4:]
+        sock.sendall(hmac.digest(key, challenge, "sha256"))
         ready = receive(sock, 1, 5.5)
         if ready == b"B":
             raise ValueError("Gateway busy or rate limited")
@@ -76,7 +85,10 @@ def request(folder, address, pcm):
             sock.sendall(struct.pack("!H", len(chunk)) + chunk)
         sock.sendall(b"\0\0")
         start = time.monotonic()
-        reply = read_reply(sock)
+        def received(audio):
+            on_first(audio, time.monotonic() - start)
+
+        reply = read_reply(sock, received if on_first is not None else None)
         elapsed = time.monotonic() - start
         return *reply, elapsed
 
@@ -88,14 +100,20 @@ def main():
     parser.add_argument("output", type=Path, help="New directory for WAV and caption PNG files")
     parser.add_argument("--connect", default="127.0.0.1", help="TCP address only, TLS always checks host")
     parser.add_argument("--port", type=int, default=9443)
+    parser.add_argument("--parts", action="store_true", help="Request early audio at a natural pause")
     args = parser.parse_args()
+
+    def report_first(audio, elapsed):
+        print(f"first={elapsed:.2f}s first_audio={len(audio)/32000:.2f}s", flush=True)
+
     if not 1 <= args.port <= 65535:
         parser.error("Invalid port")
     try:
         pcm = read_file(args.audio)
         args.output.mkdir(mode=0o700)
         try:
-            emotion, pages, audio, elapsed = request(args.folder, (args.connect, args.port), pcm)
+            emotion, pages, audio, elapsed = request(
+                args.folder, (args.connect, args.port), pcm, on_first=report_first if args.parts else None)
         except Exception:
             args.output.rmdir()
             raise

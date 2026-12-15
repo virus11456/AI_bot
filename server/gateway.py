@@ -31,7 +31,10 @@ class Gateway:
             with self.ctx.wrap_socket(conn,server_side=True) as s:
                 nonce=secrets.token_bytes(32)
                 s.sendall(b'SP01'+nonce)
-                if not hmac.compare_digest(take(s,32,time.monotonic()+6),hmac.digest(self.secret,nonce,'sha256')):return
+                proof = take(s, 32, time.monotonic() + 6)
+                parts = hmac.compare_digest(proof, hmac.digest(self.secret, b'SP01-parts\0' + nonce, 'sha256'))
+                if not parts and not hmac.compare_digest(proof, hmac.digest(self.secret, nonce, 'sha256')):
+                    return
                 if not self.lock.acquire(False):s.sendall(b'B');return
                 try:
                     now=time.monotonic()
@@ -46,10 +49,27 @@ class Gateway:
                         if n>2048 or n%2 or len(data)+n>640000:raise ValueError('audio')
                         data.extend(take(s,n,end))
                     self.hits.append(now)
-                    try:em,pages,wav=self.engine.respond(data)
+                    sent = 0
+
+                    def send_first(audio):
+                        nonlocal sent
+                        if sent or not 0 < len(audio) < 1120000 or len(audio) % 2:
+                            raise ValueError('Invalid first segment')
+                        s.settimeout(10)
+                        s.sendall(b'P' + struct.pack('!I', len(audio)) + audio)
+                        sent = len(audio)
+
+                    try:
+                        if parts:
+                            em, pages, wav = self.engine.respond(data, on_first=send_first)
+                        else:
+                            em, pages, wav = self.engine.respond(data)
+                        if (not 1 <= len(pages) <= 6 or any(len(p) != 2688 for p in pages)
+                                or not sent < len(wav) <= 1120000 or len(wav) % 2 or em not in EMOTIONS):
+                            raise ValueError('Invalid reply')
+                        wav = wav[sent:]
                     except Exception as exc:
                         print('Voice request failed:',type(exc).__name__,flush=True);s.sendall(b'E');return
-                    if not 1<=len(pages)<=6 or len(wav)>1120000:raise ValueError()
                     s.settimeout(42)
                     s.sendall(b'A'+struct.pack('!BBI',EMOTIONS.index(em),len(pages),len(wav))+b''.join(pages)+wav)
                     try:s.settimeout(2);s.unwrap().close()

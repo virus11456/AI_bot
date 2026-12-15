@@ -62,6 +62,29 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(self.engine.turns), 1)
         self.engine.speak.assert_called_once()
 
+    def test_partial_audio_is_not_cached(self):
+        self.ask.return_value = 'happy', '先說第一句話，再說第二句話。'
+        self.engine.speak.side_effect = [b'part', RuntimeError('failed')]
+        first = Mock()
+        with self.assertRaises(RuntimeError):
+            self.engine.respond(b'one', on_first=first)
+        first.assert_called_once_with(b'part')
+        self.assertFalse(self.engine.turns)
+
+    def test_parallel_reply_uses_both_engines_and_keeps_order(self):
+        self.engine.tail_tts = Mock()
+        self.engine.simplified = Mock()
+        self.engine.simplified.convert.side_effect = lambda text: text
+        self.engine._synthesize = Mock(return_value=b'tail')
+        self.engine.speak.return_value = b'head'
+        self.ask.return_value = 'happy', '先說第一句話，再說第二句話。'
+        self.engine.worker = self.enterContext(voice.ThreadPoolExecutor(max_workers=1))
+        _, _, audio = self.engine.respond(b'one')
+        self.assertEqual(audio, b'headtail')
+        self.engine.speak.assert_called_once_with('先說第一句話，', 3)
+        self.engine._synthesize.assert_called_once_with(self.engine.tail_tts, '再說第二句話。', 3)
+        self.assertEqual(self.engine.history, [['Question', self.ask.return_value[1]]])
+
     def test_thread_setting(self):
         for value in ('1', '2', '4'):
             os.environ['SPROUT_THREADS'] = value

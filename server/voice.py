@@ -2,9 +2,11 @@
 import os, json, subprocess, tempfile, re, time, threading, signal
 from pathlib import Path
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 import numpy as np
 from english import extend
+from speech_text import pronunciation, split_reply
 from PIL import Image, ImageFont, ImageDraw
 import sherpa_onnx as sherpa
 from opencc import OpenCC
@@ -53,8 +55,14 @@ def voice_threads():
 
 
 class Voice:
+    tail_tts = None
+
     def __init__(self,root,font):
         self.threads = voice_threads()
+        parallel = os.getenv('SPROUT_PARALLEL_TTS', '0')
+        if parallel not in ('0', '1') or (parallel == '1' and self.threads < 2):
+            raise ValueError('SPROUT_PARALLEL_TTS requires 0 or 1 and at least two threads when enabled')
+        workers = self.threads // 2 if parallel == '1' else self.threads
         root=Path(root)
         w=str(root/'sherpa-onnx-whisper-base/base-')
         self.asr=sherpa.OfflineRecognizer.from_whisper(encoder=w+'encoder.int8.onnx',decoder=w+'decoder.int8.onnx',tokens=w+'tokens.txt',language='',num_threads=self.threads)
@@ -63,8 +71,11 @@ class Voice:
             extra=Path(td)/'extra.txt'
             extend(k/'lexicon-us-en.txt',extra)
             vk=sherpa.OfflineTtsKokoroModelConfig(model=str(k/'model.int8.onnx'),voices=str(k/'voices.bin'),tokens=str(k/'tokens.txt'),lexicon=','.join(str(k/f'lexicon-{lang}.txt') for lang in ('zh','us-en'))+','+str(extra),data_dir=str(k/'espeak-ng-data'),dict_dir=str(k/'dict'))
-            cfg=sherpa.OfflineTtsConfig(model=sherpa.OfflineTtsModelConfig(kokoro=vk,num_threads=self.threads,provider='cpu'),rule_fsts=','.join(str(k/(t+'-zh.fst')) for t in ['phone','date','number']))
+            cfg=sherpa.OfflineTtsConfig(model=sherpa.OfflineTtsModelConfig(kokoro=vk,num_threads=workers,provider='cpu'),rule_fsts=','.join(str(k/(t+'-zh.fst')) for t in ['phone','date','number']))
             self.tts=sherpa.OfflineTts(cfg)
+            if parallel == '1':
+                self.tail_tts = sherpa.OfflineTts(cfg)
+                self.worker = ThreadPoolExecutor(max_workers=1)
         self.font=ImageFont.truetype(str(font),17,index=int(os.getenv('FONT_INDEX','0')))
         self.traditional=OpenCC('s2twp');self.simplified=OpenCC('t2s')
         self._init_session()
@@ -95,14 +106,48 @@ class Voice:
         msg=s.result.text.strip()
         if not msg:raise ValueError('no speech')
         return self.traditional.convert(msg)
-    def speak(self,answer,speaker=None):
-        zh=chinese(answer)
-        pron=self.simplified.convert(answer) if zh else answer
-        a=self.tts.generate(pron,sid=speaker_id(answer) if speaker is None else speaker,speed=1.04)
+
+    def _pronounce(self, answer):
+        return self.simplified.convert(pronunciation(answer)) if chinese(answer) else answer
+
+    def speak(self, answer, speaker=None):
+        return self._synthesize(self.tts, self._pronounce(answer),
+                                speaker_id(answer) if speaker is None else speaker)
+
+    @staticmethod
+    def _synthesize(engine, pron, speaker):
+        a=engine.generate(pron,sid=speaker,speed=1.04)
         x=np.array(a.samples,dtype=np.float32)
         if len(x)<500 or np.max(np.abs(x))<1e-4:raise ValueError('empty audio')
         out=np.interp(np.arange(0,len(x),a.sample_rate/16000),np.arange(len(x)),x)
         return (np.clip(out[:16000*35],-1,1)*26000).astype('<i2').tobytes()
+
+    def _render(self, answer, speaker, on_first):
+        if on_first is None and self.tail_tts is None:
+            return self.speak(answer, speaker)
+        first, rest = split_reply(answer)
+        if not rest:
+            return self.speak(answer, speaker)
+
+        # Each engine has a single caller. Keep text normalization on this thread.
+        pending = None
+        if self.tail_tts is not None:
+            pending = self.worker.submit(self._synthesize, self.tail_tts, self._pronounce(rest), speaker)
+        try:
+            audio = self.speak(first, speaker)
+            if len(audio) >= 1120000:
+                raise ValueError('First segment exceeds audio budget')
+            if on_first is not None:
+                on_first(audio)
+            tail = pending.result() if pending is not None else self.speak(rest, speaker)
+        except BaseException:
+            if pending is not None:
+                pending.cancel()
+            raise
+        if len(audio) + len(tail) > 1120000:
+            raise ValueError('Reply exceeds audio budget')
+        return audio + tail
+
     def captions(self,answer):
         rows=[];line=''
         for token in re.findall(r'[a-zA-Z0-9]+|.',answer):
@@ -128,7 +173,7 @@ class Voice:
         with self.guard:
             self._expire()
 
-    def respond(self, pcm):
+    def respond(self, pcm, *, on_first=None):
         start = time.monotonic()
         question = self.recognize(pcm)
         recognized = time.monotonic()
@@ -143,7 +188,7 @@ class Voice:
                           if t.answer == answer and t.speaker == speaker), None)
         reused = audio is not None
         if not reused:
-            audio = self.speak(answer, speaker)
+            audio = self._render(answer, speaker, on_first)
         spoken = time.monotonic()
         pages = self.captions(answer)
         with self.guard:

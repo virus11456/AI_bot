@@ -32,8 +32,8 @@ def require(condition, message):
 def run_turns(root, address):
     history = []
     saved = {}
-    for lang, reply in [('tw', 'happy|海水含有鹽分。'), ('en', 'happy|Air scatters sunlight.'),
-                        ('tw', None), ('tw', 'neutral|海水含有鹽分。'),
+    for lang, reply in [('tw', 'happy|海水平均含鹽量約為3.5%。'), ('en', 'happy|Air scatters sunlight.'),
+                        ('tw', None), ('tw', 'neutral|海水平均含鹽量約為3.5%。'),
                         ('en', 'neutral|Air scatters sunlight.')]:
         pcm = read_file(SERVER.parent / 'tests' / f'{lang}.aiff')
         prompt = root / 'prompt'
@@ -79,7 +79,7 @@ def main():
         exe.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-I', str(root / 'fixture.py')])
                        + ' "$@"\n')
         exe.chmod(0o700)
-        env = {k: os.environ[k] for k in ('MODEL_DIR', 'FONT_PATH', 'FONT_INDEX', 'SPROUT_THREADS')
+        env = {k: os.environ[k] for k in ('MODEL_DIR', 'FONT_PATH', 'FONT_INDEX', 'SPROUT_THREADS', 'SPROUT_PARALLEL_TTS')
                if k in os.environ}
         env.update(PATH=tmp, HOME=tmp, TMPDIR=tmp, SPROUT_CONFIG=str(root / 'keys'),
                    BIND='127.0.0.1', PORT='0')
