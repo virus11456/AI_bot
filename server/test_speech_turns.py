@@ -101,7 +101,8 @@ class SessionTest(unittest.TestCase):
         dto = SimpleNamespace(
             ContentType=SimpleNamespace(TEXT='text', ACTION='action'),
             SentenceType=SimpleNamespace(FIRST='first', MIDDLE='middle', LAST='last'),
-            TTSMessageDTO=lambda sid, stage, kind, content_detail: (sid, stage, content_detail))
+            TTSMessageDTO=lambda sid, stage, kind, content_detail: SimpleNamespace(
+                sentence_id=sid, sentence_type=stage, content_detail=content_detail))
         base = SimpleNamespace(LLMProviderBase=object)
         self.enterContext(patch.dict(sys.modules, {'core.providers.tts.dto.dto': dto,
                                                    'core.providers.llm.base': base}))
@@ -118,6 +119,7 @@ class SessionTest(unittest.TestCase):
     def turn(self, text):
         self.session.start(text)
         sid = self.session.conn.sentence_id
+        self.session.mark_audio(sid, start=True)
         self.session.mark_audio(sid)
         self.session.finish(sid)
 
@@ -149,6 +151,39 @@ class SessionTest(unittest.TestCase):
         self.session.finish(old)
         self.assertFalse(self.session.history)
         self.assertIsNotNone(self.session.active)
+
+    def test_queue_phrases_and_keep_original_history(self):
+        answer = 'Dr. Smith paid 1,280.50. 氣溫呢？-3.5°C。+2°C。'
+        reply = 'happy|' + answer
+        events = [start(), *map(delta, reply), done(reply)]
+        chunks = list(answer_chunks(events, _response_text))
+        self.assertEqual(len(chunks), 37)
+        self.provider.speech_chunks.side_effect = lambda *args: iter(chunks)
+        self.session.start('多少？')
+        messages = list(self.session.conn.tts.tts_text_queue.queue)
+        self.assertEqual([m.content_detail for m in messages],
+                         [None, 'Dr. Smith paid 1,280.50', '氣溫呢', '-3.5°C', '+2°C', None])
+        sid = self.session.conn.sentence_id
+        for phrase in messages[1:-1]:
+            self.assertTrue(phrase.sprout_phrase)
+            self.session.mark_audio(sid, start=True)
+            self.session.mark_audio(sid)
+        self.session.finish(sid)
+        self.assertEqual(list(self.session.history), [['多少？', answer]])
+
+    def test_multiple_frames_cannot_mask_a_silent_phrase(self):
+        self.turn('ok')
+        self.provider.speech_chunks.side_effect = lambda *args: iter('第一句。第二句。')
+        for silent in (0, 1):
+            self.session.start('silent')
+            sid = self.session.conn.sentence_id
+            for index in range(2):
+                self.session.mark_audio(sid, start=True)
+                if index != silent:
+                    self.session.mark_audio(sid)
+                    self.session.mark_audio(sid)
+            self.session.finish(sid)
+            self.assertEqual(list(self.session.history), [['ok', 'ok reply']])
 
     def test_partial_failure_preserves_last_good_pair(self):
         self.turn('ok')

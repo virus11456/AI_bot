@@ -79,6 +79,19 @@ HOOKS = {
         ('    conn.client_is_speaking = True', '''    if ticket is not None and ticket is not conn.sprout_request:
         return
 '''),
+        ('    if conn.tts.tts_audio_first_sentence:', '''    if sentenceType == SentenceType.FIRST and hasattr(conn, "sprout_speech"):
+        conn.sprout_speech.mark_audio(sentence_id, start=True)
+'''),
+        ('            conn.audio_rate_controller.add_message(', '''            if hasattr(conn, "sprout_speech") and sentence_id is not None and not audios:
+                async def send_current_caption():
+                    if sentence_id == conn.sentence_id and not conn.client_abort:
+                        await send_tts_message(conn, "sentence_start", text)
+                conn.audio_rate_controller.add_message(send_current_caption)
+                return
+'''),
+        ('        # 检查是否应该中止', '''        if hasattr(conn, "sprout_speech") and flow_control["sentence_id"] != conn.sentence_id:
+            return
+'''),
         ('    # 发送句子开始消息', '''    if audios and hasattr(conn, "sprout_speech"):
         conn.sprout_speech.mark_audio(sentence_id)
 '''),
@@ -95,10 +108,15 @@ HOOKS = {
                 return await speech.synthesize(sid, self, request_json)
 ''')],
     'core/providers/tts/base.py': [
+        ('        # 使用正则一次性替换', '''        # MarkdownCleaner treats a leading numeric sign as a list marker.
+        speech = getattr(self.conn, "sprout_speech", None)
+        if (speech is not None and getattr(self, "current_sentence_id", None) == speech.sentence_id
+                and re.match(r"^[+-][.]?[0-9]", original_text) and text.startswith("- ")):
+            text = original_text[0] + text[2:]
+'''),
         ('                    audio_bytes = asyncio.run(self.text_to_speak(text, None))\n'
          '                    if audio_bytes:\n                        # 使用原始文本用于显示/上报',
-         '''                    speech = getattr(self.conn, "sprout_speech", None)
-                    if speech is not None:
+         '''                    if speech is not None:
                         if self.current_sentence_id != self.conn.sentence_id:
                             return
                         if self.current_sentence_id == speech.sentence_id:
@@ -115,11 +133,10 @@ HOOKS = {
          '''            if max_repeat_time == 0 and hasattr(self.conn, "sprout_speech"):
                 self.conn.sprout_speech.fail_audio(self.current_sentence_id)
 '''),
-        ('        cut_pos = -1', '''        # Include English sentence ends while preserving decimal points.
-        if hasattr(self.conn, "sprout_speech"):
-            end = re.search(r"(?<=[a-zA-Z]{2})\\.(?=\\s+[A-Z])", current_text)
-            if end and (first_punct_pos < 0 or end.start() < first_punct_pos):
-                first_punct_pos = end.start()
+        ('                    self.tts_text_buff.append(message.content_detail)', '''                    if getattr(message, "sprout_phrase", False):
+                        text = textUtils.check_emoji(message.content_detail).strip()
+                        self.to_tts_stream(text, opus_handler=self.handle_opus)
+                        continue
 ''')],
 }
 
@@ -262,7 +279,7 @@ def connection_loop():
 
 
 def check_api_speech(root, loop, slow_test, fetch_audio):
-    # Exercise the same six speech turns with the API enabled. No real credentials.
+    # Exercise the same seven speech turns with the API enabled. No real credentials.
     def accept(method, path, *, body, headers):
         assert (method, path) == ('POST', '/v1/responses')
         assert headers['Authorization'] == 'Bearer fixture-only'
@@ -293,7 +310,7 @@ def check_api_speech(root, loop, slow_test, fetch_audio):
         connect.return_value.request.side_effect = accept
         connect.return_value.getresponse.side_effect = reply
         conn = check_speech(root, loop)
-        assert connect.call_count == 6
+        assert connect.call_count == 7
         check_interrupt(root, conn, connect.return_value, reply)
         if slow_test:
             from core.providers.llm.sprout_gpt import synthesis
@@ -368,6 +385,20 @@ def check_interrupt(root, conn, transport, normal_reply):
         assert not conn.tts.tts_audio_queue.empty()
         assert conn.tts.get_tts_text(old_id) is None
 
+        # Save callbacks already picked up by the rate controller. They can
+        # outlive clear_queues() and run after client_abort is reset.
+        controller = conn.audio_rate_controller = Mock()
+        conn.audio_flow_control = {'sentence_id': old_id}
+        sendAudioHandle._start_background_sender(conn, controller, conn.audio_flow_control)
+        packet = controller.start_sending.call_args.args[0]
+        asyncio.run(sendAudioHandle.sendAudioMessage(conn, SentenceType.FIRST, None, '舊字幕', old_id))
+        caption = controller.add_message.call_args.args[0]
+        with patch.object(sendAudioHandle, '_do_send_audio', new_callable=AsyncMock) as sender:
+            asyncio.run(caption())
+            assert json.loads(conn.websocket.send.call_args.args[0])['text'] == '舊字幕'
+            asyncio.run(packet(b'current'))
+            sender.assert_awaited_once()
+        del conn.audio_rate_controller
         asyncio.run(handleAbortMessage(conn))
         assert released.is_set() and conn.sentence_id != old_id
         assert conn.tts.tts_audio_queue.empty() and conn.tts.tts_text_queue.empty()
@@ -379,6 +410,12 @@ def check_interrupt(root, conn, transport, normal_reply):
         sendAudioHandle.sendAudio.reset_mock()
         asyncio.run(sendAudioHandle.sendAudioMessage(conn, SentenceType.MIDDLE, b'old', None, old_id))
         sendAudioHandle.sendAudio.assert_not_awaited()
+        sent = conn.websocket.send.await_count
+        with patch.object(sendAudioHandle, '_do_send_audio', new_callable=AsyncMock) as sender:
+            asyncio.run(caption())
+            asyncio.run(packet(b'old'))
+            sender.assert_not_awaited()
+        assert conn.websocket.send.await_count == sent
     assert conn.tts.get_tts_text(conn.sentence_id) == '新的回答。'
     assert json.loads((root / 'calls').read_text().splitlines()[-1]) == {
         'question': '新問題', 'history': history}
@@ -391,7 +428,7 @@ def check_interrupt(root, conn, transport, normal_reply):
     asyncio.run(startToChat(conn, '清除對話記憶。'))
     assert not conn.sprout_speech.history and (root / 'calls').read_bytes() == before
     asyncio.run(handleAbortMessage(conn))
-    print('PASS speech before final delta, abort, new turn, late frame rejection and local forget')
+    print('PASS speech before final delta, abort, new turn, late caption and frame rejection and local forget')
 
     conn.executor = SimpleNamespace(submit=lambda fn, *a, **kw: fn(*a, **kw))
     (root / 'answer').write_text('It is 3.5 percent. Try water.')
@@ -405,6 +442,24 @@ def check_interrupt(root, conn, transport, normal_reply):
         asyncio.run(sendAudioHandle.sendAudioMessage(conn, *conn.tts.tts_audio_queue.get_nowait()))
     assert conn.sprout_speech.active is None and not conn.sprout_speech.history
     print('PASS English boundaries, decimal preservation and failed synthesis excluded from memory')
+
+    # A successful HTTP response can still produce no audio frames.
+    from core.providers.tts import base
+    synthesis.fetch_audio.side_effect = None
+    asyncio.run(startToChat(conn, 'Any sound?'))
+    with patch.object(base, 'audio_bytes_to_data_stream') as encoder:
+        def encode(audio, *, callback, **kwargs):
+            if encoder.call_count == 1:
+                callback(b'frame1')
+                callback(b'frame2')
+
+        encoder.side_effect = encode
+        conn.tts.tts_text_priority_thread()
+        assert encoder.call_count == 2
+    while not conn.tts.tts_audio_queue.empty():
+        asyncio.run(sendAudioHandle.sendAudioMessage(conn, *conn.tts.tts_audio_queue.get_nowait()))
+    assert conn.sprout_speech.active is None and not conn.sprout_speech.history
+    print('PASS silent second phrase excluded from memory despite multiple first-phrase frames')
 
 
 def check_speech(root, loop):
@@ -464,6 +519,8 @@ def check_speech(root, loop):
         ('雨水呢？', '水蒸發時，鹽分留在海裡。', ['水蒸發時', '鹽分留在海裡']),
         ('Why is the sky blue?', 'Air scatters blue light.', ['Air scatters blue light']),
         ('And at sunset?', 'More red light reaches you.', ['More red light reaches you']),
+        ('金額和氣溫呢？', 'Dr. Smith paid 1,280.50. 氣溫呢？-3.5°C。+2°C。',
+         ['Dr. Smith paid 1,280.50', '氣溫呢', '-3.5°C', '+2°C']),
         ('失敗測試', None, ['目前無法取得回答', '請稍後再試']),
         ('還在嗎？', '我在。', ['我在']),
     ]
@@ -484,10 +541,12 @@ def check_speech(root, loop):
         assert list(conn.sprout_speech.history) == history[-4:]
         if answer is not None:
             history.append([question, answer])
+            assert conn.tts.tts_text_queue.qsize() == len(phrases) + 2  # FIRST, phrases, LAST
 
         conn.tts.tts_text_priority_thread()
         payloads = [c.args[1] for c in synthesis.fetch_audio.call_args_list]
-        assert [p['request']['text'] for p in payloads] == phrases
+        actual = [p['request']['text'] for p in payloads]
+        assert actual == phrases, actual
         assert all(p['request']['text_type'] == 'plain' for p in payloads)
         assert all(p['audio']['voice_type'] == VOICE for p in payloads)
         queue = conn.tts.tts_audio_queue
@@ -511,7 +570,7 @@ def check_speech(root, loop):
     conn.close.assert_awaited_once()
     assert len((root / 'calls').read_text().splitlines()) == len(turns)
     assert conn.tts.tts_text_queue.empty()
-    print(f'PASS {conn.llm.backend.name} simulation: six XiaoZhi turns, Doubao requests, captions, recovery and exit')
+    print(f'PASS {conn.llm.backend.name} simulation: seven XiaoZhi turns, Doubao requests, captions, recovery and exit')
     return conn
 
 

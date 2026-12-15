@@ -8,6 +8,7 @@ import uuid
 from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
 
 from . import synthesis
+from .phrases import phrases, spoken_text
 from .stream import Cancellation, Cancelled
 
 
@@ -28,10 +29,13 @@ class SpeechSession:
     def _current(self, token):
         return self.active is token and self.sentence_id == self.conn.sentence_id
 
-    def _put(self, stage, text=None):
+    def _put(self, stage, text=None, *, phrase=False):
         kind = ContentType.TEXT if text is not None else ContentType.ACTION
-        self.conn.tts.tts_text_queue.put(
-            TTSMessageDTO(self.sentence_id, stage, kind, content_detail=text))
+        message = TTSMessageDTO(self.sentence_id, stage, kind, content_detail=text)
+        if phrase:
+            message.sprout_phrase = True
+            self.phrases_without_audio += 1
+        self.conn.tts.tts_text_queue.put(message)
 
     def abort(self, *, close=False):
         with self.lock:
@@ -57,7 +61,8 @@ class SpeechSession:
         token = Cancellation()
         with self.lock:
             self.active = token
-            self.audio_sent = False
+            self.phrases_without_audio = 0
+            self.awaiting_frame = False
             self.audio_failed = False
             self.sentence_id = self.conn.sentence_id = uuid.uuid4().hex
             self._put(SentenceType.FIRST)
@@ -91,17 +96,20 @@ class SpeechSession:
         parts = []
         try:
             token.check()
-            for chunk in self.provider.speech_chunks(token, question, history):
+            chunks = self.provider.speech_chunks(token, question, history)
+            for raw in phrases(chunks):
+                parts.append(raw)
+                text = spoken_text(raw)
                 with self.lock:
                     if not self._current(token):
                         return
-                    self._put(SentenceType.MIDDLE, chunk)
-                    parts.append(chunk)
+                    if text:
+                        self._put(SentenceType.MIDDLE, text, phrase=True)
             answer = ''.join(parts)
             with self.lock:
                 if not self._current(token):
                     return
-                if not answer:
+                if not spoken_text(answer):
                     self._error()
                     return
                 self.conn.tts.store_tts_text(self.sentence_id, answer)
@@ -113,9 +121,6 @@ class SpeechSession:
             with self.lock:
                 if self._current(token):
                     self.conn.logger.warning('Sprout GPT failed: ' + type(exc).__name__)
-                    if parts:
-                        # Drop any buffered, unfinished phrase before the error message.
-                        self._put(SentenceType.FIRST)
                     self._error()
 
     async def synthesize(self, sentence_id, tts, payload):
@@ -155,16 +160,23 @@ class SpeechSession:
             if self.active and self.sentence_id == sentence_id:
                 self.audio_failed = True
 
-    def mark_audio(self, sentence_id):
+    def mark_audio(self, sentence_id, *, start=False):
+        # Each phrase must produce a frame. Extra frames from another phrase
+        # cannot compensate for a dropped or empty synthesis result.
         with self.lock:
-            if self.active and self.sentence_id == sentence_id:
-                self.audio_sent = True
+            if not self.active or self.sentence_id != sentence_id:
+                return
+            if start:
+                self.awaiting_frame = self.phrases_without_audio > 0
+            elif self.awaiting_frame:
+                self.awaiting_frame = False
+                self.phrases_without_audio -= 1
 
     def finish(self, sentence_id):
         with self.lock:
             if self.active is None or not self.conn.sentence_id == self.sentence_id == sentence_id:
                 return
-            if self.pending and self.audio_sent and not self.audio_failed:
+            if self.pending and self.phrases_without_audio == 0 and not self.audio_failed:
                 self.history.append(self.pending)
                 self.last = time.monotonic()
             self.active = self.pending = None

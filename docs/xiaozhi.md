@@ -68,19 +68,20 @@ python3.12 -I tools/verify-xiaozhi-ota.py "$XIAOZHI_SOURCE"
 
 ### 可重跑的離線驗證
 
-在專案根目錄執行。前四項只需 Python 3.12 及本機 shell。第五項另需社群版原始碼，將 `XIAOZHI_SOURCE` 設為該儲存庫中 `main/xiaozhi-server` 目錄的路徑。
+在專案根目錄執行。前五項只需 Python 3.12 及本機 shell。第六項另需社群版原始碼，將 `XIAOZHI_SOURCE` 設為該儲存庫中 `main/xiaozhi-server` 目錄的路徑。
 
 ```sh
 python3.12 -S server/test_xiaozhi.py -v
 python3.12 -S server/test_gpt_backend.py -v
 python3.12 -S server/test_speech_turns.py -v
+python3.12 -S server/test_phrases.py -v
 python3.12 -S server/test_synthesis.py -v
 python3.12 -I -S tools/verify-xiaozhi.py "$XIAOZHI_SOURCE"
 ```
 
-第五項使用 [90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 的載入程式、對話類別與模型基底類別。只複製這三個檔案至臨時目錄並核對 SHA-256，模擬日誌、聲紋常數和 Codex CLI。測試不讀取現用主機的配置，不啟動社群版服務，也不發出 GPT 請求。
+第六項使用 [90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 的載入程式、對話類別與模型基底類別。只複製這三個檔案至臨時目錄並核對 SHA-256，模擬日誌、聲紋常數和 Codex CLI。測試不讀取現用主機的配置，不啟動社群版服務，也不發出 GPT 請求。
 
-2026-12-15 本機實測通過九項小智模組測試、十項 GPT 連線與檢查工具測試、十二項串流與記憶測試、四項合成傳輸測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
+2026-12-15 本機實測通過九項小智模組測試、十項 GPT 連線與檢查工具測試、十四項串流與記憶測試、六項分句測試、四項合成傳輸測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
 
 ### 串流、打斷與短期記憶
 
@@ -88,12 +89,14 @@ python3.12 -I -S tools/verify-xiaozhi.py "$XIAOZHI_SOURCE"
 
 | 功能 | 實際行為 |
 | --- | --- |
-| 串流回答 | 明確選用 Responses API 後，[串流讀取器](../server/sprout_gpt/stream.py)逐段讀取文字，移除表情前綴後交給小智分句合成。缺少可辨識的表情前綴時會等完整回答。預設 Codex CLI 由檔案取得完整文字，未啟用逐字串流 |
-| 打斷 | 收到小智的 `abort` 事件時，取消該輪 CLI 程序或中斷 API 連線，並取消正在等待的語音合成工作，讓舊輪次的文字和音訊失效。小智原有程式清空佇列、重設音訊流量控制並送出停止訊息。下一題可接手，舊工作結束時不會影響新一題 |
-| 記憶 | [每條連線](../server/sprout_gpt/speech.py)在記憶體保留最近四組完整問答。須有音訊送出、後端成功送出該輪停止訊息，且沒有已知的合成失敗。打斷和失敗都略過，先前成功的問答仍可用 |
+| 串流回答 | 明確選用 Responses API 後，[串流讀取器](../server/sprout_gpt/stream.py)逐段讀取文字，移除表情前綴後，由[分句程式](../server/sprout_gpt/phrases.py)把可朗讀的段落送入小智合成佇列。缺少可辨識的表情前綴時會等完整回答。預設 Codex CLI 由檔案取得完整文字，未啟用逐字串流 |
+| 打斷 | 收到小智的 `abort` 事件時，取消該輪 CLI 程序或中斷 API 連線，並取消正在等待的語音合成工作，讓舊輪次的文字和音訊失效。小智原有程式清空佇列、重設音訊流量控制並送出停止訊息。播放佇列中的字幕與音訊在送出前再次核對輪次，換題後略過舊內容 |
+| 記憶 | [每條連線](../server/sprout_gpt/speech.py)在記憶體保留最近四組完整問答。每段都須有至少一個音訊封包交給傳送流程，且後端成功送出該輪停止訊息，沒有已知的合成失敗。打斷和失敗都略過，先前成功的問答仍可用 |
 | 清除 | 可說「清除對話記憶」或「Clear chat history」，匹配後在本機清空，不呼叫 GPT。距上次成功結束已滿 180 秒時，在下一題開始前清空。連線關閉時也會清空。這些操作只清除本模組的上下文，無法刪除供應商或上游日誌 |
 
 上限四組及 180 秒為本次選用的預設值。記憶按連線區隔，同一條連線上換人說話時請先清除。串流開始後，模型若中途失敗，已經播出的內容無法收回。已送出的請求可能仍計費。停止等待後，供應商仍可能處理較早收到的合成請求。伺服器已送出音訊和停止訊息，也無法保證喇叭已播完。
+
+**分句規則**　第一段遇到逗號可先送出，後續以句末標點為主。引號與括號內的標點會等到外層再分句。數字後的逗號或全形冒號會等下一字，以保留 `1,280`、`15：30`。英文句點後有空格且接大寫字母、數字或漢字時，會檢查常見稱謂、姓名縮寫與連續縮寫。遇到未涵蓋的縮寫仍可能誤判。串流正常結束才送出未斷句的尾段，失敗時丟棄尾段。
 
 **產生及核對補丁**　指定乾淨的社群版 90242ce 測試副本，將 `XIAOZHI_SOURCE` 指向其中的 `main/xiaozhi-server`。從本專案根目錄執行以下指令，只在臨時位置產生補丁並檢查可否套用。
 
@@ -103,7 +106,7 @@ python3.12 -I -S tools/verify-xiaozhi.py --show-patch "$XIAOZHI_SOURCE" > "$patc
 git -C "$XIAOZHI_SOURCE/../.." apply --check --directory=main/xiaozhi-server "$patch_file"
 ```
 
-日後僅在隔離副本中整合時，審閱補丁後才對該副本執行相同的 `git apply` 指令並移除 `--check`。再依下方設定安裝文字模組。整合條件為 `SproutGPT`、`Intent: nointent`、`Memory: nomem`、`TTS: DoubaoTTS`、`delete_audio: true` 及一般問答模式。工具呼叫、持久記憶和通話模式不在本次範圍內。補丁只修改後端的輸入、打斷、關閉連線、音訊傳送、TTS 分句及豆包合成請求流程，不包含韌體或帳號資料。
+日後僅在隔離副本中整合時，審閱補丁後才對該副本執行相同的 `git apply` 指令並移除 `--check`。再依下方設定安裝同一提交的完整 `sprout_gpt` 目錄。新版補丁和模組需配套使用。整合條件為 `SproutGPT`、`Intent: nointent`、`Memory: nomem`、`TTS: DoubaoTTS`、`delete_audio: true` 及一般問答模式。工具呼叫、持久記憶和通話模式不在本次範圍內。補丁只修改後端的輸入、打斷、關閉連線、音訊傳送、TTS 分句及豆包合成請求流程，不包含韌體或帳號資料。
 
 ### 小智問答與播音佇列
 
@@ -113,16 +116,18 @@ git -C "$XIAOZHI_SOURCE/../.." apply --check --directory=main/xiaozhi-server "$p
 python3.12 -I -S tools/verify-xiaozhi.py --speech "$XIAOZHI_SOURCE"
 ```
 
-2026-12-15 已核對 18 個上游檔案的 SHA-256，並在臨時目錄加入上述補丁。從 [startToChat](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/handle/receiveAudioHandle.py#L43-L106) 輸入合成的辨識文字，經過社群版的意圖判斷、對話、GPT 模組、分句、[豆包請求組裝](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/providers/tts/doubao.py#L23-L89)和字幕流程。測試先用模擬 CLI，再用模擬 Responses API，各跑六輪。兩次都模擬語音合成 HTTP 回覆、音訊編碼與裝置連線，另測串流期間打斷及立即追問。未測收音、真實合成、實體 OK 鍵、喇叭緩衝或端到端延遲。
+2026-12-15 已核對 18 個上游檔案的 SHA-256，並在臨時目錄加入上述補丁。從 [startToChat](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/handle/receiveAudioHandle.py#L43-L106) 輸入合成的辨識文字，經過社群版的意圖判斷、對話、GPT 模組、分句、[豆包請求組裝](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/providers/tts/doubao.py#L23-L89)和字幕流程。測試先用模擬 CLI，再用模擬 Responses API，各跑七輪。兩次都模擬語音合成 HTTP 回覆、音訊編碼與裝置連線，另測串流期間打斷及立即追問。未測收音、真實合成、實體 OK 鍵、喇叭緩衝或端到端延遲。
 
 | 測試情境 | 本機確認結果 |
 | --- | --- |
 | 中文和英文各兩輪 | 每題呼叫選定的模擬服務一次，帶入最多四組已完成問答。問題與回答均無測試聲紋姓名或表情代碼 |
-| 播音與字幕 | 每段請求使用指定的「灣灣小何」代碼，字幕與送合成的分句相符。上游會去掉分句首尾的部分標點 |
+| 播音與字幕 | 每段請求使用指定的「灣灣小何」代碼，字幕與送合成的分句相符。分句時略去部分首尾標點，對話記憶保留分句前的文字、空格與標點 |
+| 中英混合與正負號 | 逐字回傳 `Dr. Smith paid 1,280.50. 氣溫呢？-3.5°C。+2°C。`，串流讀取器產生 37 個文字片段。合併後只送入 4 筆文字訊息，逐段核對字幕與合成請求。未計開始與結束訊息，這項數據只衡量佇列操作次數 |
 | CLI 故障或 API 回傳 401 及下一輪 | 故障時送出預設提示，沒有重播舊答。失敗的一輪不進入記憶，下一輪仍可使用先前的成功問答 |
 | 傳送提問字幕或開始播音訊號時打斷 | 不再把已取消的提問交給 GPT，也不會把播音狀態設回進行中 |
-| 暫停回傳尾句後打斷 | 首句已送往模擬合成服務。下一題開始後，前一輪的尾句和延遲音訊未送出，舊回答沒有寫入記憶 |
+| 暫停回傳尾句後打斷 | 首句已送往模擬合成服務。下一題開始後，再次執行舊輪次已排程的字幕和音訊傳送，兩者都被攔下，舊回答沒有寫入記憶 |
 | 英文分句與合成故障 | 保留小數 3.5，在英文句點切分。第二句合成失敗時，即使已送出首句，整輪仍不寫入記憶 |
+| 編碼未產生音訊 | 第一句產生兩個音訊封包，第二句合成傳回成功但編碼沒有產生封包，整輪未進入追問記憶 |
 | 明確說「再見」 | 命中本次測試指定的結束指令，不呼叫 GPT 或送出合成請求 |
 
 [上游設定](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/config.yaml#L793-L811) 的 `DoubaoTTS.voice` 預設為 `BV001_streaming`。「灣灣小何」出現在說明註解。本次只在測試配置明確選用 `zh_female_wanwanxiaohe_moon_bigtts`。若日後在隔離環境試聽，需核對生效的 TTS 類型及 `private_voice`，此欄位有值時優先於 `voice`。保留現用智能體的音色設定。
