@@ -10,6 +10,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+from sprout_gpt.stream import Cancellation
 from sprout_gpt.brain import GPTLoginError, GPTTimeoutError, ask as real_ask
 
 
@@ -74,6 +75,20 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(self.answer(dialogue), ["Hello!"])
         self.assertEqual(self.ask.call_count, 2)
 
+    def test_cancelled_worker_can_finish_after_replacement_starts(self):
+        first, second = Cancellation(), Cancellation()
+        with patch.object(self.provider.backend, "stream", side_effect=lambda *args: iter(["hello"])):
+            old = self.provider.speech_chunks(first, "first", [])
+            self.assertEqual(next(old), "hello")
+            first.cancel()
+            replacement = self.provider.speech_chunks(second, "second", [])
+            self.assertEqual(next(replacement), "hello")
+            old.close()
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.answer([message("user", "third")])
+            replacement.close()
+        self.assertEqual(self.answer([message("user", "third")]), ["Hello!"])
+
     def test_cli_login_error_is_redacted_and_environment_limited(self):
         with patch("sprout_gpt.brain.subprocess.Popen") as launch, patch.dict(
             os.environ, {"HTTPS_PROXY": "http://proxy.invalid", "PRIVATE_KEY": "secret"}
@@ -95,6 +110,7 @@ class ProviderTest(unittest.TestCase):
         with patch("sprout_gpt.brain.subprocess.Popen") as launch, \
                 patch("sprout_gpt.brain.os.killpg") as kill:
             proc = launch.return_value
+            proc.poll.return_value = None
             proc.communicate.side_effect = [subprocess.TimeoutExpired("cmd", 37), (None, b"secret")]
             with self.assertRaises(GPTTimeoutError) as error:
                 real_ask("Hello")

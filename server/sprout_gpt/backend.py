@@ -1,10 +1,13 @@
 """One explicitly selected GPT transport for the community XiaoZhi plug-in."""
+from contextlib import nullcontext, suppress
 import http.client
 import json
 import os
 import re
+import socket
 
 from . import brain
+from .stream import answer_chunks, events
 
 MAX_RESPONSE = 256 * 1024
 
@@ -35,28 +38,51 @@ def _response_text(response):
     return ''.join(parts)
 
 
-def _api_answer(model, key, text, history):
-    body = json.dumps({
+def _api_reply(model, key, text, history, cancel=None):
+    payload = {
         'model': model,
         'instructions': brain.instructions(),
         'input': brain.question_json(text, history),
         'store': False, 'tools': [], 'max_output_tokens': 512,
-    }).encode()
+    }
+    if cancel:
+        cancel.check()
+        payload['stream'] = True
+        payload['instructions'] += 'Use short spoken clauses with natural punctuation.'
+    body = json.dumps(payload).encode()
     # No configurable origin, redirects or application-level retries.
     conn = http.client.HTTPSConnection('api.openai.com', timeout=37)
     try:
-        conn.request('POST', '/v1/responses', body=body, headers={
-            'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
-        })
-        reply = conn.getresponse()
-        if reply.status == 401:
-            raise brain.GPTLoginError('GPT authentication failed')
-        if reply.status != 200:
-            raise RuntimeError(f'GPT API HTTP {reply.status}')
-        raw = reply.read(MAX_RESPONSE + 1)
-        if len(raw) > MAX_RESPONSE:
-            raise RuntimeError('GPT response too large')
-        return brain.parse_reply(_response_text(json.loads(raw)))
+        if cancel:
+            # If interrupted during DNS or TLS setup, do not submit the prompt.
+            conn.connect()
+            sock = conn.sock
+
+        def interrupt():
+            if sock:
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+        with cancel.interrupt_with(interrupt) if cancel else nullcontext():
+            if cancel:
+                cancel.check()
+            conn.request('POST', '/v1/responses', body=body, headers={
+                'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
+            })
+            reply = conn.getresponse()
+            if reply.status == 401:
+                raise brain.GPTLoginError('GPT authentication failed')
+            if reply.status != 200:
+                raise RuntimeError(f'GPT API HTTP {reply.status}')
+            if cancel:
+                for chunk in answer_chunks(events(reply, MAX_RESPONSE), _response_text):
+                    cancel.check()
+                    yield chunk
+            else:
+                raw = reply.read(MAX_RESPONSE + 1)
+                if len(raw) > MAX_RESPONSE:
+                    raise RuntimeError('GPT response too large')
+                yield brain.parse_reply(_response_text(json.loads(raw)))
     except TimeoutError:
         raise brain.GPTTimeoutError('GPT timed out') from None
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
@@ -86,4 +112,12 @@ class XiaoZhiGPT:
     def ask(self, text, history=()):
         if self.name == 'codex':
             return brain.ask(text, history)
-        return _api_answer(self.model, self._key, text, history)
+        answer, = _api_reply(self.model, self._key, text, history)
+        return answer
+
+    def stream(self, text, history, cancel):
+        if self.name == 'codex':
+            _, answer = brain.ask(text, history, cancel=cancel)
+            yield answer
+        else:
+            yield from _api_reply(self.model, self._key, text, history, cancel)

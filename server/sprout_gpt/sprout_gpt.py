@@ -1,10 +1,12 @@
 """Text-only LLM plug-in for the community xiaozhi-esp32-server Python backend."""
+from contextlib import contextmanager
 import json
 import threading
 
 from core.providers.llm.base import LLMProviderBase
 
 from .backend import XiaoZhiGPT
+from .stream import Cancellation
 
 
 def _question(content):
@@ -53,16 +55,43 @@ class LLMProvider(LLMProviderBase):
     def __init__(self, config):
         self.backend = XiaoZhiGPT()
         self._busy = threading.Lock()
+        self._owner = None
 
-    def response(self, session_id, dialogue, **kwargs):
-        question, history = dialogue_text(dialogue)
+    @contextmanager
+    def _slot(self, token):
+        # A cancelled request can still be unwinding (e.g. during DNS lookup).
+        # It must neither block its replacement nor release the new owner's slot.
         if not self._busy.acquire(blocking=False):
             raise RuntimeError("Sprout GPT busy")
         try:
-            _, answer = self.backend.ask(question, history)
+            token.check()
+            if self._owner is not None and not self._owner.cancelled:
+                raise RuntimeError("Sprout GPT busy")
+            self._owner = token
         finally:
             self._busy.release()
+        try:
+            yield
+        finally:
+            with self._busy:
+                if self._owner is token:
+                    self._owner = None
+
+    def response(self, session_id, dialogue, **kwargs):
+        question, history = dialogue_text(dialogue)
+        with self._slot(Cancellation()):
+            _, answer = self.backend.ask(question, history)
         yield answer
+
+    def start_sprout(self, conn, text):
+        from .speech import SpeechSession
+        if not hasattr(conn, "sprout_speech"):
+            conn.sprout_speech = SpeechSession(conn, self)
+        conn.sprout_speech.start(text)
+
+    def speech_chunks(self, token, question, history):
+        with self._slot(token):
+            yield from self.backend.stream(question, history, token)
 
     def response_with_functions(self, session_id, dialogue, functions=None, **kwargs):
         raise NotImplementedError("Configure Intent: nointent for this text-only provider")

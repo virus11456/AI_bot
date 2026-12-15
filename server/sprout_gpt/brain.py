@@ -1,5 +1,5 @@
 """Codex CLI text generation. No microphone, speech models or network listener."""
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import json
 import os
 from pathlib import Path
@@ -57,7 +57,9 @@ class GPTTimeoutError(RuntimeError):
     """The request exceeded the voice service deadline."""
 
 
-def ask(text, history=()):
+def ask(text, history=(), *, cancel=None):
+    if cancel:
+        cancel.check()
     rule = prompt(text, history)
     with tempfile.TemporaryDirectory() as td:
         result=Path(td)/'answer'
@@ -69,13 +71,20 @@ def ask(text, history=()):
             args + ['-o', str(result), '-'], cwd=td, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
         )
-        try:
-            _, diagnostics = proc.communicate(rule.encode(), timeout=37)
-        except subprocess.TimeoutExpired:
+        def stop():
             with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            raise GPTTimeoutError('GPT timed out') from None
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+        with cancel.interrupt_with(stop) if cancel else nullcontext():
+            try:
+                _, diagnostics = proc.communicate(rule.encode(), timeout=37)
+            except subprocess.TimeoutExpired:
+                stop()
+                proc.communicate()
+                raise GPTTimeoutError('GPT timed out') from None
+        if cancel:
+            cancel.check()
         if proc.returncode or not result.exists():
             # CLI diagnostics may include prompts and private service details.
             # Only classify known errors. Never print the raw output.
