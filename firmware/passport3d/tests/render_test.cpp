@@ -1,3 +1,5 @@
+#include "../../../device/Sprout/sprites.h"
+#define SPROUT_HOST_SPRITES
 #include "../sprout3d.h"
 #include <cassert>
 #include <cstdio>

@@ -1,3 +1,4 @@
+import re
 import shutil
 import sys
 import subprocess
@@ -35,6 +36,20 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.target / "sprites.h").read_bytes(), prepare.SPRITES.read_bytes())
         for f in ("config.h", "config.json", "cw2017_battery_monitor.cc", "cw2017_battery_monitor.h"):
             self.assertEqual((self.target / f).read_bytes(), (prepare.ROOT / "board" / f).read_bytes())
+
+    def test_staged_relative_includes(self):
+        prepare.overlay(self.root)
+        # Check every preprocessor branch, as the upstream board checker does.
+        include = re.compile(r'^\s*#\s*include\s*["<](\.{1,2}/[^">]+)[">]')
+        for source in self.target.iterdir():
+            if source.suffix not in (".cc", ".cpp", ".c", ".h", ".hpp"):
+                continue
+            for number, line in enumerate(source.read_text().splitlines(), 1):
+                match = include.match(line)
+                if match:
+                    path = match.group(1)
+                    self.assertTrue((source.parent / path).is_file(),
+                                    f"{source.name}:{number}: missing {path}")
 
     def test_export_isolated_fixture(self):
         def run(*args):

@@ -6,7 +6,7 @@
 
 預設按 OK 切換對話，上下鍵調音量。韌體採用 FoloToy 小智公開版 **2.5.0**，與現機 **2.1.0.51** 不同。上游預設關閉 ESP 喚醒詞，無法保證沿用舊版喚醒方式。[Codex 模型設定](docs/codex-model.md)只影響小智社群版的文字請求，未切換現機服務。
 
-離線檢查涵蓋 7 項板級模擬測試、原版點陣逐像素比對及 320 幀渲染檢查。語音流程以模擬資料分別驗證預設模型和 `gpt-6.1-terra` 的設定，詳見 [Terra 驗證說明](docs/terra-verification.md)。[WSS 測試](docs/passport-wss.md)模擬裝置收發訊息並檢查上游的中斷處理，尚未用實機驗證。
+離線檢查涵蓋 8 項板級模擬測試、原版點陣逐像素比對及 320 幀渲染檢查。語音流程以模擬資料分別驗證預設模型和 `gpt-6.1-terra` 的設定，詳見 [Terra 驗證說明](docs/terra-verification.md)。[WSS 測試](docs/passport-wss.md)模擬裝置收發訊息並檢查上游的中斷處理，尚未用實機驗證。
 
 測試與韌體建置結果請依目標提交的 [GitHub Actions 紀錄](https://github.com/virus11456/AI_bot/actions/workflows/passport3d.yml) 核對，詳見[韌體建置說明](firmware/passport3d/README.md)。
 

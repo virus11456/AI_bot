@@ -3,10 +3,8 @@
 
 // prepare.py stages the project's original bitmap data beside this header.
 // Host builds can also use the in-tree assets without a staging step.
-#if defined(ESP_PLATFORM)
+#ifndef SPROUT_HOST_SPRITES
 #include "sprites.h"
-#else
-#include "../../device/Sprout/sprites.h"
 #endif
 
 namespace sprout3d {
