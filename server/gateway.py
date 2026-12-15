@@ -67,4 +67,8 @@ if __name__=='__main__':
     root=Path(os.getenv('CREDENTIALS_DIRECTORY') or os.environ['SPROUT_CONFIG'])
     token=bytes.fromhex((root/'device.hex').read_text().strip())
     server=Gateway(Voice(os.environ['MODEL_DIR'],os.environ['FONT_PATH']),root/'server.pem',root/'server.key',token)
-    with socket.create_server((os.getenv('BIND','127.0.0.1'),int(os.getenv('PORT','9443'))),backlog=4) as sock:server.serve(sock)
+    port = int(os.getenv('PORT', '9443'))
+    with socket.create_server((os.getenv('BIND', '127.0.0.1'), port), backlog=4) as sock:
+        if port == 0:
+            print(f'Listening on port {sock.getsockname()[1]}', flush=True)
+        server.serve(sock)
