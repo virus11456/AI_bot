@@ -26,6 +26,8 @@ jobs:
           python -B tests/test_overlay.py -v
           python -B tests/test_factory_profile.py -v
           python -B tests/test_verify_factory.py -v
+          python -B tests/test_wake.py -v
+          python -B tests/test_flash_frames.py -v
       - name: Test model selection, bilingual turns and playback with fixtures
         working-directory: server
         run: |
@@ -47,6 +49,18 @@ jobs:
 
   firmware:
     needs: host
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: factory
+            flag: ''
+            suffix: ''
+          - profile: wake-word
+            flag: '--wake-word'
+            suffix: '-wake-word'
+    env:
+      WAKE_FLAG: ${{ matrix.flag }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -70,7 +84,8 @@ jobs:
           source "$IDF_PATH/export.sh"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/upstream"
           PASSPORT_UPSTREAM="$GITHUB_WORKSPACE/upstream" python -B project/firmware/passport3d/tests/test_factory_profile.py -v
-          python -B project/firmware/passport3d/prepare.py --factory-profile upstream staged
+          PASSPORT_UPSTREAM="$GITHUB_WORKSPACE/upstream" python -B project/firmware/passport3d/tests/test_wake.py -v
+          python -B project/firmware/passport3d/prepare.py --factory-profile ${WAKE_FLAG:+"$WAKE_FLAG"} upstream staged
           cd staged
           python scripts/build.py --list-boards --json > "$RUNNER_TEMP/boards.json"
           python - "$RUNNER_TEMP/boards.json" <<'PY'
@@ -116,7 +131,7 @@ jobs:
           mkdir "$out"
           printf '%s\n' "禁止刷入。僅供開發檢查，未驗證開機、資料保留或還原。" \
             "DO NOT FLASH. Untested app only. Source: $GITHUB_SHA" > "$out/WARNING.txt"
-          python -B ../project/firmware/passport3d/verify_factory.py >> "$out/WARNING.txt"
+          python -B ../project/firmware/passport3d/verify_factory.py ${WAKE_FLAG:+"$WAKE_FLAG"} >> "$out/WARNING.txt"
           cat "$out/WARNING.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           cp build/xiaozhi.bin "$out/app-only-untested.bin"
           cmp build/xiaozhi.bin "$out/app-only-untested.bin"
@@ -125,7 +140,7 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: AI-Passport-橘色小芽-8-bit-app-only-untested-${{ github.sha }}
+          name: AI-Passport-橘色小芽-8-bit${{ matrix.suffix }}-app-only-untested-${{ github.sha }}
           path: |
             firmware-artifact/app-only-untested.bin
             firmware-artifact/SHA256SUMS

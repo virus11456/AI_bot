@@ -1,4 +1,5 @@
 """Check staged IDF build outputs offline. No device access or installation."""
+import argparse
 from functools import reduce
 import hashlib
 import json
@@ -63,7 +64,26 @@ def check_app(data):
     require(hashlib.sha256(data[:end]).digest() == data[end:], "Invalid appended SHA-256")
 
 
-def verify(root):
+def verify_wake(root, data, config):
+    from flash_frames import pixels
+    from wake_model import MODEL, PACK_SHA256, pack
+    for key in ("USE_ESP_WAKE_WORD", "USE_AFE_WAKE_WORD", "USE_CUSTOM_WAKE_WORD",
+                "SEND_WAKE_WORD_DATA", "WAKE_WORD_DETECTION_IN_LISTENING"):
+        require(f"CONFIG_{key}=y" not in config, f"Unexpected {key}")
+    packed, license_text = pack(root / "managed_components/espressif__esp-sr")
+    require(data.count(packed) == 1 and data.count(struct.pack("<32s", b"wn9_index")) == 1,
+            "Expected exactly one intact embedded WakeNet pack")
+    frames = pixels()
+    require(len(frames) == 21 * 96 * 96 * 2 and data.count(frames) == 1,
+            "Expected exactly one set of original flash frames")
+    return (f"Sprout | 21 distinct RGB565 frames | {len(frames)} bytes verified\n"
+            f"ESP-SR 2.4.7 | {MODEL} | {len(packed)} bytes | SHA-256 {PACK_SHA256}\n"
+            f"僅供 ESP32-C3 開發測試。待機喚醒「你好小智」尚未實測，無反應請按 OK。\n"
+            f"{license_text}")
+
+
+def verify(root, *, wake_word=False):
+    require(wake_word == (root / "main/wake_model.py").is_file(), "Wake profile flag mismatch")
     build = root / "build"
     config = (root / "sdkconfig").read_text().splitlines()
     for key in ("FLASH_NONE_ASSETS", "ESPTOOLPY_FLASHSIZE_8MB", "LANGUAGE_ZH_TW"):
@@ -75,10 +95,16 @@ def verify(root):
     require(offsets == [OFFSET], "Unexpected app offset")
     data = (build / "xiaozhi.bin").read_bytes()
     check_app(data)
-    return (f"ESP32-C3 | zh-TW | 8 MiB config | 15 partitions + MD5 verified\n"
-            f"Factory offset {OFFSET:#x} | {len(data)} of {CAPACITY} bytes | {CAPACITY-len(data)} free\n"
-            f"App checksum and appended digest verified | file SHA-256 {hashlib.sha256(data).hexdigest()}")
+    report = (f"ESP32-C3 | zh-TW | 8 MiB config | 15 partitions + MD5 verified\n"
+              f"Factory offset {OFFSET:#x} | {len(data)} of {CAPACITY} bytes | {CAPACITY-len(data)} free\n"
+              f"App checksum and appended digest verified | file SHA-256 {hashlib.sha256(data).hexdigest()}")
+
+    if wake_word:
+        report += "\n" + verify_wake(root, data, config)
+    return report
 
 
 if __name__ == "__main__":
-    print(verify(Path.cwd()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wake-word", action="store_true")
+    print(verify(Path.cwd(), wake_word=parser.parse_args().wake_word))

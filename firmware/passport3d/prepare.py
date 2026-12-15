@@ -66,7 +66,9 @@ def overlay(out):
     source.write_text(code, encoding="utf-8")
 
 
-def stage(repo, out, *, factory_profile=False):
+def stage(repo, out, *, factory_profile=False, wake_word=False):
+    if wake_word and not factory_profile:
+        raise ValueError("--wake-word requires --factory-profile")
     repo = repo.resolve(strict=True)
     if not repo.is_dir():
         raise ValueError("Expected a local Git checkout")
@@ -97,6 +99,9 @@ def stage(repo, out, *, factory_profile=False):
     if factory_profile:
         from factory_profile import apply_profile
         apply_profile(out)
+        if wake_word:
+            from wake_profile import apply_wake
+            apply_wake(out)
 
 
 if __name__ == "__main__":
@@ -105,6 +110,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--factory-profile", action="store_true",
                         help="Stage for the 15-partition factory layout without external assets or upgrades")
+    parser.add_argument("--wake-word", action="store_true",
+                        help="Embed the local C3 standby wake model (requires --factory-profile)")
     args = parser.parse_args()
-    stage(args.upstream, args.output, factory_profile=args.factory_profile)
+    stage(args.upstream, args.output, factory_profile=args.factory_profile, wake_word=args.wake_word)
     print(f"Prepared {PIN}. No compilation, flash or device access.")

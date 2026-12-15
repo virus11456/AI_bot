@@ -8,9 +8,41 @@
 #include <atomic>
 #include <cstring>
 #include <cstdlib>
+#ifdef PASSPORT_FLASH_FRAMES
+#include <array>
+#include "sprout_flash_frames.h"
+#else
 #include <esp_heap_caps.h>
+#endif
 
 namespace passport {
+
+#ifdef PASSPORT_FLASH_FRAMES
+// Give every unique frame an immutable identity, including for the LVGL cache.
+// constexpr prevents a runtime copy into a writable framebuffer.
+static constexpr lv_image_dsc_t FlashImage(const uint8_t* data) {
+    lv_image_dsc_t image{};
+    image.header.magic = LV_IMAGE_HEADER_MAGIC;
+    image.header.cf = LV_COLOR_FORMAT_RGB565;
+    image.header.w = 96;
+    image.header.h = 96;
+    image.header.stride = 96 * sizeof(uint16_t);
+    image.data_size = 96 * 96 * sizeof(uint16_t);
+    image.data = data;
+    return image;
+}
+
+static inline const lv_image_dsc_t* FlashFrame(sprout3d::Mode mode, uint32_t ms) {
+    using namespace sprout3d;
+    static constexpr auto images = [] {
+        std::array<lv_image_dsc_t, sizeof(kFrames) / sizeof(kFrames[0])> result{};
+        for (unsigned i = 0; i < result.size(); ++i) result[i] = FlashImage(kFrames[i]);
+        return result;
+    }();
+    const auto index = kFrameIndex[static_cast<unsigned>(mode)][(ms / 125) % 16];
+    return &images[index];
+}
+#endif
 
 class SproutDisplay final : public SpiLcdDisplay {
 public:
@@ -71,8 +103,12 @@ public:
 private:
     lv_obj_t* avatar_ = nullptr;
     lv_timer_t* timer_ = nullptr;
+#ifdef PASSPORT_FLASH_FRAMES
+    const lv_image_dsc_t* image_ = nullptr;
+#else
     lv_image_dsc_t image_{};
     uint16_t* pixels_ = nullptr;
+#endif
     std::atomic<bool> waiting_{false};
     bool system_ = false;
     bool visible_ = false;
@@ -84,8 +120,12 @@ private:
         if (self->timer_) lv_timer_delete(self->timer_);
         self->timer_ = nullptr;
         self->avatar_ = nullptr;
+#ifdef PASSPORT_FLASH_FRAMES
+        self->image_ = nullptr;
+#else
         heap_caps_free(self->pixels_);
         self->pixels_ = nullptr;
+#endif
         self->visible_ = false;
     }
 
@@ -97,6 +137,7 @@ private:
         visible_ = false;
     }
 
+#ifndef PASSPORT_FLASH_FRAMES
     // Defer the single framebuffer allocation until general startup is done.
     // Leave a reserve for networking, audio and LVGL. This is a heuristic,
     // not a measurement of peak heap consumption on a device.
@@ -115,6 +156,7 @@ private:
         image_.data = reinterpret_cast<const uint8_t*>(pixels_);
         return true;
     }
+#endif
 
     static void OnTick(lv_timer_t* timer) {
         // Called by LVGL, already serialized by the port. No network, audio
@@ -144,17 +186,27 @@ private:
                 Restore();
                 return;
         }
+#ifdef PASSPORT_FLASH_FRAMES
+        const auto* next = FlashFrame(mode, ms);
+        if (!visible_ || next != image_) {
+            image_ = next;
+            lv_image_set_src(avatar_, image_);
+        }
+#else
         if (!pixels_ && !Allocate()) {
             lv_timer_pause(timer_);
             return;
         }
         sprout3d::render(pixels_, mode, ms);
+#endif
         if (!visible_) {
             label_was_visible_ = !lv_obj_has_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
             image_was_visible_ = !lv_obj_has_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+#ifndef PASSPORT_FLASH_FRAMES
             lv_image_set_src(avatar_, &image_);
+#endif
             lv_obj_remove_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
             visible_ = true;
         }
