@@ -68,16 +68,17 @@ python3.12 -I tools/verify-xiaozhi-ota.py "$XIAOZHI_SOURCE"
 
 ### 可重跑的離線驗證
 
-在專案根目錄執行。第一項只需 Python 3.12 及本機 shell。第二項另需社群版原始碼，將 `XIAOZHI_SOURCE` 設為該儲存庫中 `main/xiaozhi-server` 目錄的路徑。
+在專案根目錄執行。前兩項只需 Python 3.12 及本機 shell。第三項另需社群版原始碼，將 `XIAOZHI_SOURCE` 設為該儲存庫中 `main/xiaozhi-server` 目錄的路徑。
 
 ```sh
 python3.12 -S server/test_xiaozhi.py -v
+python3.12 -S server/test_gpt_backend.py -v
 python3.12 -I -S tools/verify-xiaozhi.py "$XIAOZHI_SOURCE"
 ```
 
-第二項使用 [90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 的載入程式、對話類別與模型基底類別。只複製這三個檔案至臨時目錄並核對 SHA-256，模擬日誌、聲紋常數和 Codex CLI。測試不讀取現用主機的配置，不啟動社群版服務，也不發出 GPT 請求。
+第三項使用 [90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 的載入程式、對話類別與模型基底類別。只複製這三個檔案至臨時目錄並核對 SHA-256，模擬日誌、聲紋常數和 Codex CLI。測試不讀取現用主機的配置，不啟動社群版服務，也不發出 GPT 請求。
 
-2026-12-15 本機實測通過八項單元測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
+2026-12-15 本機實測通過八項小智模組測試、十項 GPT 連線與檢查工具測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
 
 ### 小智問答與播音佇列
 
@@ -87,28 +88,51 @@ python3.12 -I -S tools/verify-xiaozhi.py "$XIAOZHI_SOURCE"
 python3.12 -I -S tools/verify-xiaozhi.py --speech "$XIAOZHI_SOURCE"
 ```
 
-2026-12-15 已核對 17 個上游檔案的 SHA-256，從 [startToChat](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/handle/receiveAudioHandle.py#L43-L106) 輸入合成的辨識文字，經過社群版的意圖判斷、對話、GPT 模組、分句、[豆包請求組裝](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/providers/tts/doubao.py#L23-L89)和字幕流程。測試逐輪執行，模擬 CLI、HTTP 回覆、音訊編碼與裝置連線，未測收音、真實合成、同時提問或中途打斷。
+2026-12-15 已核對 17 個上游檔案的 SHA-256，從 [startToChat](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/handle/receiveAudioHandle.py#L43-L106) 輸入合成的辨識文字，經過社群版的意圖判斷、對話、GPT 模組、分句、[豆包請求組裝](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/providers/tts/doubao.py#L23-L89)和字幕流程。測試先用模擬 CLI，再用模擬 Responses API，各跑六輪。兩次都模擬語音合成 HTTP 回覆、音訊編碼與裝置連線，未測收音、真實合成、同時提問或中途打斷。
 
 | 測試情境 | 本機確認結果 |
 | --- | --- |
-| 中文和英文各兩輪 | 每題呼叫模擬 CLI 一次，帶入最近兩組完整問答。問題與回答均無測試聲紋姓名或表情代碼 |
+| 中文和英文各兩輪 | 每題呼叫選定的模擬服務一次，帶入最近兩組完整問答。問題與回答均無測試聲紋姓名或表情代碼 |
 | 播音與字幕 | 每段請求使用指定的「灣灣小何」代碼，字幕與送合成的分句相符。上游會去掉分句首尾的部分標點 |
-| CLI 故障及下一輪 | 故障時送出預設提示，沒有重播舊答。上一個問題沒有回答，下一輪從空白上下文恢復 |
+| CLI 故障或 API 回傳 401 及下一輪 | 故障時送出預設提示，沒有重播舊答。上一個問題沒有回答，下一輪從空白上下文恢復 |
 | 明確說「再見」 | 命中本次測試指定的結束指令，不呼叫 GPT 或送出合成請求 |
 
 [上游設定](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/config.yaml#L793-L811) 的 `DoubaoTTS.voice` 預設為 `BV001_streaming`。「灣灣小何」出現在說明註解。本次只在測試配置明確選用 `zh_female_wanwanxiaohe_moon_bigtts`。若日後在隔離環境試聽，需核對生效的 TTS 類型及 `private_voice`，此欄位有值時優先於 `voice`。保留現用智能體的音色設定。
 
 ### 單獨驗證真實 GPT
 
-下方指令會使用當前帳號的 Codex 額度，送出一個固定問題。僅在已登入且允許呼叫 GPT 的測試主機上從儲存庫根目錄執行。無須提供小智帳號、安裝模型或接上裝置。
+在儲存庫根目錄執行 [check_gpt.py](../server/check_gpt.py)。工具使用和社群版小智相同的文字模組，無須安裝語音模型或連接裝置。預設檢查 CLI 版本指令、必要參數及本機登入狀態，不送出問題。
 
 ```sh
-python3.12 -S -c "from server.sprout_gpt.brain import ask; print(ask('為什麼海水是鹹的？'))"
+python3.12 -S server/check_gpt.py
 ```
 
-2026-12-15 雲端開發環境的 `codex login status` 顯示已登入，首次實測超過 37 秒。帶入環境既有的代理與 CA 設定後收到 HTTP 401，CLI 回報無法更新登入。未更動登入設定，沒有驗證本環境的真實 GPT 回答。這項測試獨立於先前的 Mac 結果及尚未重測的 VPS。
+確認可使用測試帳號的 Codex 額度後，以下指令擇一執行。第一項只測一題中文。第二項測中文、英文各一題及一次追問，總共最多四次請求。每種語言都從空白對話開始。工具要求用數字與單位回答蘋果數量，核對答案與格式，印出每題耗時，遇到第一個錯誤即停止。這只能檢查簡單的問答和上下文，無法衡量一般對話或發音品質。
 
-[文字模組](../server/sprout_gpt/brain.py) 允許 CLI 繼承 HTTP、HTTPS、NO_PROXY 及 CA 相關設定，未傳入整份服務環境。CLI 失敗時，已知的 401 訊息對應 `GPTLoginError`，超過 37 秒對應 `GPTTimeoutError`。其他未辨識的 CLI 錯誤維持通用提示。程式不輸出 CLI 原始診斷。若要分享測試結果，只需記錄錯誤類別，請勿提交任何登入檔或原始日誌。
+```sh
+python3.12 -S server/check_gpt.py --live codex
+python3.12 -S server/check_gpt.py --live codex --bilingual
+```
+
+**2026-12-15 實測**　雲端開發環境的 CLI 顯示已登入，首次實測超過 37 秒。帶入環境既有的代理與 CA 設定後收到 HTTP 401，CLI 回報無法更新登入。用新工具重測，本機檢查通過，實際第一題仍收到 `GPTLoginError`。未更動登入設定，沒有驗證本環境的真實 GPT 回答。此結果獨立於先前的 Mac 測試及尚未重測的 VPS。
+
+[文字模組](../server/sprout_gpt/brain.py) 只讓 CLI 繼承執行所需的路徑、語系、HTTP 代理與 CA 設定。已知的 401 訊息對應 `GPTLoginError`，CLI 超過 37 秒對應 `GPTTimeoutError`。檢查工具不輸出命令原始診斷、登入資訊或回答。勿分享登入檔或原始日誌。
+
+### 選用 OpenAI Responses API
+
+只影響社群版小智的 [GPT 模組](../server/sprout_gpt/backend.py) 及上方檢查工具。Sprout Direct 仍使用 Codex CLI。**API 獨立計費**，詳見[官方價格](https://openai.com/api/pricing/)。未設定時使用 Codex，登入失敗也不會切換到 API。只有明確決定使用 API 的隔離測試主機才需要以下環境變數。
+
+| 變數 | 設定 |
+| --- | --- |
+| `SPROUT_XIAOZHI_BACKEND` | 預設 `codex`。選用 API 時明確設為 `openai` |
+| `SPROUT_OPENAI_MODEL` | 指定該 API 專案可用、支援 Responses 和純文字輸出的 GPT 模型完整 ID |
+| `SPROUT_OPENAI_API_KEY` | 透過主機的秘密管理機制提供專用 API 金鑰。勿填進裝置、小智控制台、公開 YAML 或命令列 |
+
+模組啟動時讀取設定。API 模式下缺少模型或金鑰會停止初始化。請先用 `python3.12 -S server/check_gpt.py` 確認 `backend=openai`。此時只確認本機設定格式，無法確認金鑰權限。確認費用後，`python3.12 -S server/check_gpt.py --live openai` 送出一題，另加 `--bilingual` 會擴大到最多四題。`--live` 指定的方式必須和實際設定一致。
+
+[Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) 僅接收提示詞、提問文字及最近兩組完整問答。模組直接以 HTTPS 連線至 `api.openai.com/v1/responses`，不套用 CLI 的代理設定。設定 `store=false`、無工具、輸出上限 512 tokens，連線與讀取的 socket 逾時為 37 秒。不跟隨重新導向、不自動重試。只有一則已完成的助理文字訊息會送往播音。供應商的[資料保存政策](https://platform.openai.com/docs/guides/your-data)仍適用。
+
+本輪以官方文件的回覆範例核對解析器，並用模擬服務驗證雙語追問、逾時、401、重新導向、未完成回覆與工具呼叫。未使用真實 API 金鑰或發出付費請求。
 
 ### 隔離環境的設定範例
 
@@ -127,4 +151,4 @@ system_error_response: "目前無法取得回答，請稍後再試。"
 
 - 這份範例停用工具意圖與持久記憶，僅測一般問答。需要裝置操作、MCP 或自訂角色時，需另外評估。語音後端提供的系統提示和長期記憶不會自動移植。
 - 每次取當前提問及最多兩組相鄰的完整問答，略過系統訊息、工具結果與可辨識的說話人欄位，使用 [brain.py](../server/sprout_gpt/brain.py) 的小芽提示詞。對話保存與清除由呼叫端管理，模組本身不跨請求儲存文字。第三方後端的日誌和存取權限仍須另查。
-- 使用同主機已登入且相容的 Codex CLI，部署前以專用低權限帳號確認模型可用性及用量。模組一次處理一題，收到完整答覆後才回傳純文字。遇到忙線或 GPT 故障交由後端處理，沒有改用其他模型的邏輯。不要將 CLI 對外公開。
+- 預設使用同主機已登入且相容的 Codex CLI，部署前以專用低權限帳號確認模型可用性及用量。模組一次處理一題，收到完整答覆後才回傳純文字。遇到忙線或 GPT 故障交由後端處理，沒有改用其他模型的邏輯。不要將 CLI 對外公開。

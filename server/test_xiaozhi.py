@@ -19,13 +19,14 @@ def message(role, content):
 
 class ProviderTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"SPROUT_XIAOZHI_BACKEND": "codex"}))
         # The external backend is optional. Only emulate the base class in unit tests.
         base = types.ModuleType("core.providers.llm.base")
         base.LLMProviderBase = object
         with patch.dict(sys.modules, {base.__name__: base}):
             self.module = importlib.import_module("sprout_gpt.sprout_gpt")
         self.provider = self.module.LLMProvider({})
-        self.ask = self.enterContext(patch.object(self.module, "ask", return_value=("happy", "Hello!")))
+        self.ask = self.enterContext(patch.object(self.provider.backend, "ask", return_value=("happy", "Hello!")))
 
     def answer(self, dialogue, session="one"):
         return list(self.provider.response(session, dialogue))
@@ -119,7 +120,7 @@ exit 1
 """)
             fake.chmod(0o700)
             with patch.dict(os.environ, {"PATH": tmp, "HOME": tmp}, clear=True), \
-                    patch.object(self.module, "ask", real_ask):
+                    patch.object(self.provider.backend, "ask", real_ask):
                 for _ in range(2):
                     self.assertEqual(self.answer([message("user", "Hello")]), ["Hello!"])
             self.assertEqual((root / "calls").read_text(), "xx")

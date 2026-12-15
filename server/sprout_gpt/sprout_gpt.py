@@ -4,7 +4,7 @@ import threading
 
 from core.providers.llm.base import LLMProviderBase
 
-from .brain import ask, brief_mode
+from .backend import XiaoZhiGPT
 
 
 def _question(content):
@@ -51,7 +51,7 @@ class LLMProvider(LLMProviderBase):
     """No shared conversation state. XiaoZhi owns ASR, session history and TTS."""
 
     def __init__(self, config):
-        brief_mode()  # Fail on an invalid setting before accepting a conversation.
+        self.backend = XiaoZhiGPT()
         self._busy = threading.Lock()
 
     def response(self, session_id, dialogue, **kwargs):
@@ -59,7 +59,7 @@ class LLMProvider(LLMProviderBase):
         if not self._busy.acquire(blocking=False):
             raise RuntimeError("Sprout GPT busy")
         try:
-            _, answer = ask(question, history)
+            _, answer = self.backend.ask(question, history)
         finally:
             self._busy.release()
         yield answer

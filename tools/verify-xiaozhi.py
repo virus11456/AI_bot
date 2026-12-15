@@ -129,6 +129,34 @@ def speech_doubles():
     return modules
 
 
+def check_api_speech(root):
+    # Exercise the same six speech turns with the API enabled. No real credentials.
+    def accept(method, path, *, body, headers):
+        assert (method, path) == ('POST', '/v1/responses')
+        assert headers['Authorization'] == 'Bearer fixture-only'
+        data = json.loads(body)
+        assert data['model'] == 'gpt-test' and data['store'] is False and data['tools'] == []
+        with (root / 'calls').open('a') as f:
+            print(data['input'], file=f)
+
+    def reply():
+        if (root / 'fail').exists():
+            return SimpleNamespace(status=401)
+        output = {'type': 'message', 'role': 'assistant', 'status': 'completed',
+                  'content': [{'type': 'output_text', 'text': 'happy|' + (root / 'answer').read_text()}]}
+        data = json.dumps({'status': 'completed', 'output': [output]}).encode()
+        return SimpleNamespace(status=200, read=lambda limit: data[:limit])
+
+    (root / 'calls').unlink()
+    settings = {'SPROUT_XIAOZHI_BACKEND': 'openai', 'SPROUT_OPENAI_MODEL': 'gpt-test',
+                'SPROUT_OPENAI_API_KEY': 'fixture-only'}
+    with patch.dict(os.environ, settings), patch('http.client.HTTPSConnection') as connect:
+        connect.return_value.request.side_effect = accept
+        connect.return_value.getresponse.side_effect = reply
+        check_speech(root)
+        assert connect.call_count == 6
+
+
 def check_speech(root):
     import requests
     from core.connection import ConnectionHandler
@@ -233,7 +261,7 @@ def check_speech(root):
     conn.close.assert_awaited_once()
     assert len((root / 'calls').read_text().splitlines()) == len(turns)
     assert conn.tts.tts_text_queue.empty()
-    print('PASS six turns through XiaoZhi chat, Doubao voice requests, captions, failure, recovery and local exit')
+    print(f'PASS {conn.llm.backend.name} simulation: six XiaoZhi turns, Doubao requests, captions, recovery and exit')
 
 
 def main():
@@ -258,6 +286,7 @@ def main():
                 patch.dict(os.environ, {'HOME': tmp, 'PATH': tmp, 'TMPDIR': tmp}, clear=True):
             if args.speech:
                 check_speech(root)
+                check_api_speech(root)
             else:
                 check(root)
 
