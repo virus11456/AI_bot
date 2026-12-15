@@ -1,0 +1,7 @@
+numpy==2.5.5
+sherpa-onnx==2.0.4
+opencc-python-reimplemented==0.1.7
+Pillow==13.0.0
+cryptography==51.0.1
+soundfile==0.14.0
+pyserial==3.5

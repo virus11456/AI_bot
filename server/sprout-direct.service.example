@@ -1,0 +1,39 @@
+[Unit]
+Description=Sprout speech prototype (loopback)
+After=network-online.target
+[Service]
+Type=simple
+User=passport
+Group=passport
+WorkingDirectory=/opt/sprout-direct/server
+Environment=HOME=/var/lib/passport
+Environment=PATH=/opt/passport/node_modules/.bin:/usr/local/bin:/usr/bin:/bin
+Environment=MODEL_DIR=/opt/sprout-direct/models
+Environment=FONT_PATH=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+Environment=FONT_INDEX=3
+Environment=BIND=127.0.0.1
+Environment=PORT=9443
+LoadCredential=device.hex:/etc/sprout-direct/device.hex
+LoadCredential=server.pem:/etc/sprout-direct/server.pem
+LoadCredential=server.key:/etc/sprout-direct/server.key
+ExecStart=/opt/sprout-direct/.venv/bin/python -B gateway.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ReadWritePaths=/var/lib/passport/.codex
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+LimitCORE=0
+StandardError=null
+StandardOutput=journal
+MemoryMax=2200M
+CPUQuota=125%
+TasksMax=128
+Restart=on-failure
+RestartSec=15
