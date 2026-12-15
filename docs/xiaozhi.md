@@ -36,9 +36,35 @@
 
 這是備用方案，無須啟動 Sprout Direct 的 Whisper、Kokoro 或語音閘道。模組不開網路監聽埠。它實作的是 [xinnan-tech/xiaozhi-esp32-server 的 Python 模型介面](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/utils/llm.py)，不能直接上傳到小智官方控制台。
 
-**音色線索。** 該版本的 [DoubaoTTS 和 HuoshanDoubleStreamTTS 範例](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/config.yaml#L793-L824)列出「灣灣小何」代碼 `zh_female_wanwanxiaohe_moon_bigtts`。需向服務商確認目前可開通的版本、權限、價格及中英文表現。沒有驗證此聲音和原機聽感相同，也沒有移轉官方帳號的權益。
+### 原音色的核對結果
 
-**韌體條件。** 原機能否在不重刷的情況下指定另一台伺服器仍待確認。先核對實際韌體版本與[連線配置來源](https://docs.xiaozhi.me/zh/reference/ota.html)。只有確認相容、完成備份且獲准後才做裝置連線測試。
+[火山引擎音色表](https://www.volcengine.com/docs/6561/1257544)將「灣灣小何」列在豆包語音合成 1.0，代碼 `zh_female_wanwanxiaohe_moon_bigtts`，語種為「中文-台湾口音」。這和社群版 [DoubaoTTS 及 HuoshanDoubleStreamTTS 範例](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/config.yaml#L793-L824)相符。「小何 2.0」另有代碼 `zh_female_xiaohe_uranus_bigtts`，暫不替換。仍需確認現機供應商、另行開通的權限與價格，以及兩種語言的實際聽感。僅憑名稱無法確認兩邊聲音相同。
+
+### 先辨認現機有沒有自訂連線選項
+
+以下是 FoloToy [公開的小智 2.5 版](https://github.com/FoloToy/folo-ai-passport-xiaozhi/tree/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf) 的程式碼核對結果。現機有自訂小芽主題，尚未確認與此版相同。
+
+1. 優先查看已有的版本紀錄或配網畫面。公開版的 [OK 鍵在啟動中可進入配網](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/main/boards/folotoy/ai-passport/README.md#controls)，會中斷一般連線。現階段無須重啟、清除 Wi-Fi 或解除綁定。
+2. [公開版開啟了 OTA 欄位](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/main/boards/common/wifi_board.cc#L52-L70)。它[鎖定的配網元件 3.3.1](https://components.espressif.com/components/78/esp-wifi-connect/versions/3.3.1) 在裝置本地配網頁稱為[「進階選項 → 自定義 OTA 位址」](https://github.com/78/esp-wifi-connect/blob/cc103899ea8199b0fbf18c9b6e65152d9a92091e/assets/wifi_configuration.html#L1309-L1329)，簡中為「高级选项 → 自定义 OTA 地址」。只記錄版本及欄位有無，勿填寫、儲存或分享現有網址。
+3. [欄位留空時使用編譯預設值](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/main/ota.cc#L46-L53)。OTA 服務會收到裝置識別與網路資訊，還能[寫入連線設定及通知更新](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/main/ota.cc#L149-L247)。請勿在此填入 OpenAI API、WebSocket 或 Sprout Direct 的網址。即使恢復原網址，已寫入的設定也可能保留。
+
+公開版的 [8 MB 分區表](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/partitions/v2/8m.csv) 有兩個 OTA 應用分區，和本專案的 [factory、recovery 配置](../device/Sprout/partitions.csv) 不同。不可據此推定現機分區或套用公開版映像。實機測試前需取得同意並另行核對備份、版本、分區和回復方式。
+
+### 離線驗證連線設定
+
+[社群版單機模式](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/api/ota_handler.py#L300-L354) 會查找 `data/bin` 的新版檔案。[ConnectionOnlyOTA](../server/sprout_ota.py) 是供隔離測試使用的處理類別，繼承該版本的 `OTAHandler`。只有測試程式明確載入時才生效。它不開啟監聽埠，也不會隨 GPT 模組自動啟用。
+
+在另裝 `aiohttp` 的 Python 3.12 環境中，將 `XIAOZHI_SOURCE` 指向 [90242ce 的 main/xiaozhi-server](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server)，從本專案根目錄執行。
+
+```sh
+python3.12 -I tools/verify-xiaozhi-ota.py "$XIAOZHI_SOURCE"
+```
+
+2026-12-15 使用 aiohttp 3.14.5 通過。程式核對三個上游檔案的 SHA-256，使用臨時目錄、虛構識別碼及空檔案，直接呼叫上游處理程式。日誌、主機位址及下載基底網址由測試替代。
+
+- 原處理程式為測試版本 2.5.0 回傳了 99.0.0 下載網址。過濾後只保留時間、固定 WSS 網址、驗證過的權杖與協定版本 1。另測強制更新與主題欄位均未傳出，下載處理程式回傳 404。
+- 測試配置要求單機模式、啟用驗證、無免驗清單、無 MQTT。網址改變、權杖無效、時間資料缺失或協定版本不符時拒絕回覆連線資料。
+- 測試未驗證實體裝置身分、TLS、語音或官方帳號。上游可能記錄裝置資訊，權杖核對也無法取代裝置存取控管。原始路由、[裝置端另有的升級與素材工具](https://github.com/FoloToy/folo-ai-passport-xiaozhi/blob/e9e6d5bfc2b7312144dd8b302e2e93e014837ebf/main/mcp_server.cc#L140-L155)不受此類別控制。請勿對外開放或指向現機。
 
 ### 可重跑的離線驗證
 
