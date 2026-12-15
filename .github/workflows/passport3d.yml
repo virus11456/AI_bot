@@ -44,6 +44,11 @@ jobs:
         run: |
           python -IBS tools/verify-xiaozhi.py --speech xz/main/xiaozhi-server
           python -IBS tools/verify-xiaozhi.py --speech --codex-model gpt-6.1-terra xz/main/xiaozhi-server
+      - name: Verify VPS-only speech and check the standalone deployment patch
+        run: |
+          python -IBS tools/verify-xiaozhi.py --vps-only xz/main/xiaozhi-server
+          python -IBS tools/verify-xiaozhi.py --vps-only --show-patch xz/main/xiaozhi-server > "$RUNNER_TEMP/vps-only.patch"
+          git -C xz apply --check --directory=main/xiaozhi-server "$RUNNER_TEMP/vps-only.patch"
       - name: Verify simulated WSS traffic and upstream interrupt handling
         run: python -IBS tools/verify-passport-wss.py xz/main/xiaozhi-server
 

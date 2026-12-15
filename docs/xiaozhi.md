@@ -1,6 +1,54 @@
-# 保留小智語音，讓 GPT 回答
+# 保留小智語音，讓 VPS 回答
 
-[回到交接進度](../README.md#接手進度)
+[回到最新交接](../README.md)
+
+## 強制路由
+
+**現機仍使用官方服務。** 目標是由小智原服務把語音辨識成文字，VPS 只負責產生回答文字，再由小智原服務用「灣灣小何」播音。保留裝置介面、字幕、按鍵與綁定。選到同名模型、聽到相似音色或偶爾成功呼叫 `ask_codex` 都不足以驗收。
+
+| 位置 | 目前能確認的範圍 |
+| --- | --- |
+| 官方智能體 | 尚未確認能把每輪問答送往指定 VPS，並在故障時禁止官方模型代答。社群版補丁無法安裝到官方控制台。 |
+| 隔離的社群版後端 | 只驗證辨識完成後的文字路由。測試用的辨識文字、CLI 與合成回覆均為模擬資料，不能證明官方語音服務可在此使用。 |
+| 正式環境 | 未部署、未更動 OTA 或 MCP 橋接。若原辨識或原播音缺少授權、無法接入或無法確認是原服務，就停止切換。不可自行替換語音模型，也不要改裝置連線來試錯。 |
+
+### 在隔離副本核對補丁
+
+使用 Python 3.12，從本專案根目錄執行。將 `XIAOZHI_SOURCE` 指向[社群版 90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 乾淨副本中的 `main/xiaozhi-server`。下列指令先跑離線測試，再產生嚴格版補丁並檢查能否套用，不寫入上游原始碼。
+
+```sh
+(
+  set -e
+  python3.12 -IBS tools/verify-xiaozhi.py --vps-only "$XIAOZHI_SOURCE"
+  patch_file=$(mktemp)
+  trap 'rm -f "$patch_file"' EXIT
+  python3.12 -IBS tools/verify-xiaozhi.py --vps-only --show-patch "$XIAOZHI_SOURCE" > "$patch_file"
+  git -C "$XIAOZHI_SOURCE/../.." apply --check --directory=main/xiaozhi-server "$patch_file"
+)
+```
+
+整合時只使用這份嚴格補丁，搭配同一提交的完整 [server/sprout_gpt](../server/sprout_gpt) 目錄，放在社群版 `main/xiaozhi-server/core/providers/llm/` 下。下表用於核對隔離測試環境，無須為測試修改現機或主機設定。
+
+| 檢查項目 | 嚴格版要求 |
+| --- | --- |
+| 環境變數 | 明設 `SPROUT_CODEX_MODEL=gpt-6.1-terra` 與 `SPROUT_XIAOZHI_BACKEND=codex` |
+| 單機設定 | `read_config_from_api: false`、`delete_audio: true` |
+| `selected_module` 與各模組的 `type` | `LLM: SproutGPT` 對應 `sprout_gpt`，`Intent: nointent` 對應 `nointent`，`Memory: nomem` 對應 `nomem`，`TTS: DoubaoTTS` 對應 `doubao` |
+| 模擬合成 | 生效音色為 `zh_female_wanwanxiaohe_moon_bigtts`，有值的 `private_voice` 優先於 `voice`。此條件只用於核對測試配置，未確認與現機相同。 |
+
+### 驗收條件
+
+一般提問經 `sprout_gpt` 交給同機 Codex CLI，明確指定 `gpt-6.1-terra`。一次處理一題。初始化檢查失敗時拒絕載入。執行中發現設定或提供者不符時，顯示固定字幕並停止。CLI 故障或逾時時，交給合成服務的提示為「目前無法取得回答，請稍後再試。」各種失敗都不得交給上游聊天、意圖模型、MCP 或另一個 API。啟用、額度、喚醒、結束口令和打斷等事件須分開核對。
+
+日誌中的 `VPS-only dispatch codex gpt-6.1-terra` 只能證明嘗試派送。要確認模型確實完成該輪，還須核對 CLI 結果及供應商紀錄。
+
+以合成的中英文問題測試追問、打斷及故障後恢復。每輪核對 CLI 呼叫次數、指定模型及結果，並確認上游回答次數為零。只記錄必要的統計與狀態，不保存問題、回答、錄音、識別碼或憑證。爭議話題測試要檢查提示是否允許討論政治與歷史、區分事實、各方主張及不確定性。模擬測試無法判斷真實回答品質，模型與語音供應商的限制仍適用。
+
+即使離線驗證通過，仍需核實原語音授權、正式服務的路由能力與日誌處理。取得同意後才可做實機對照，逐輪比對原辨識、音色、字幕、按鍵打斷、追問與失敗提示。未驗證官方角色、長期記憶與裝置控制能否沿用。
+
+## 先前方案與測試紀錄
+
+以下保留既有選項供比對。單獨安裝模組、舊版 `--show-patch` 補丁與 Responses API 設定均不保證強制路由。以下切換或連線步驟不適用於本次離線驗收。
 
 首選是保留目前的 AI Passport 綁定、橘色小芽、按鍵和「灣灣小何」。先確認目前的智能體可用哪些模型，暫不修改設定。以下三條路徑的測試結果不能互相替代。
 

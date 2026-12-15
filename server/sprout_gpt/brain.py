@@ -66,11 +66,11 @@ def validate_codex_model(model):
     return model
 
 
-def ask(text, history=(), *, cancel=None, model=MODEL):
+def ask(text, history=(), *, cancel=None, model=MODEL, prefix=''):
     if cancel:
         cancel.check()
     validate_codex_model(model)
-    rule = prompt(text, history)
+    rule = prefix + prompt(text, history)
     with tempfile.TemporaryDirectory() as td:
         result=Path(td)/'answer'
         args=['codex','exec','--model',model,'--ignore-user-config','--ignore-rules','--sandbox','read-only','--ephemeral','--skip-git-repo-check','-c','web_search="disabled"','-c','model_reasoning_effort="low"']
