@@ -1,16 +1,16 @@
 # AI Passport 橘色小芽 8-bit 語音互動
 
-## 2026-12-16 開發交接
+## 2026-12-16 原廠 15 分區板型適配
+
+**僅供開發檢查，請勿刷入現機。** 現機的應用程式為 `2.1.0-xiaozhi.51`，復原程式為 `2.1.0-installer.51`。本版採用 FoloToy 小智公開版 **2.5.0**，以 `--factory-profile` 配合原廠分區配置，只取應用程式映像（app-only）。新版尚未在實機運行，也未實測能否還原原版程式、綁定與設定。
 
 本版沿用[原版橘色小芽點陣圖](device/Sprout/sprites.h)，將 32 × 32 像素等比放大三倍，顯示為 96 × 96 像素。待機、聆聽、思考與說話各有 16 幀，每 125 毫秒更新一次。播音時嘴型依節奏開合，未做音素同步。
 
-預設按 OK 切換對話，上下鍵調音量。韌體採用 FoloToy 小智公開版 **2.5.0**，與現機 **2.1.0.51** 不同。上游預設關閉 ESP 喚醒詞，無法保證沿用舊版喚醒方式。[Codex 模型設定](docs/codex-model.md)只影響小智社群版的文字請求，未切換現機服務。
+公開版預設按 OK 切換對話，上下鍵調音量，關閉 ESP 喚醒詞。本版保留原 OTA 網址，停用自動升級，未接入自架語音服務。[Codex 模型設定](docs/codex-model.md)只影響小智社群版的文字請求。舊版喚醒方式、綁定及原音色能否沿用仍待確認。
 
-離線檢查涵蓋 8 項板級模擬測試、原版點陣逐像素比對及 320 幀渲染檢查。語音流程以模擬資料分別驗證預設模型和 `gpt-6.1-terra` 的設定，詳見 [Terra 驗證說明](docs/terra-verification.md)。[WSS 測試](docs/passport-wss.md)模擬裝置收發訊息並檢查上游的中斷處理，尚未用實機驗證。
+前版 CI 包含 8 項板級測試與 47 項伺服器測試。[Terra 驗證](docs/terra-verification.md)與 [WSS 測試](docs/passport-wss.md)使用模擬資料。本版新增測試的結果與應用程式大小，請核對目標提交的 [GitHub Actions 紀錄](https://github.com/virus11456/AI_bot/actions/workflows/passport3d.yml)。
 
-測試與韌體建置結果請依目標提交的 [GitHub Actions 紀錄](https://github.com/virus11456/AI_bot/actions/workflows/passport3d.yml) 核對，詳見[韌體建置說明](firmware/passport3d/README.md)。
-
-下一步先在實際網路與裝置上驗收語音辨識、播音、打斷、原音色及斷線恢復，再安排玩法與發布。**請勿將合併映像 `merged-binary.bin` 直接刷入現機。**
+下一步先核對[映像與分區檢查結果](firmware/passport3d/README.md)，確認還原方式及執行期間的設定寫入風險。實機測試另需取得同意。請勿將裝置備份、私人設定、識別資料、憑證或主機資訊提交到 Git。
 
 ---
 

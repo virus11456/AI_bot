@@ -66,7 +66,7 @@ def overlay(out):
     source.write_text(code, encoding="utf-8")
 
 
-def stage(repo, out):
+def stage(repo, out, *, factory_profile=False):
     repo = repo.resolve(strict=True)
     if not repo.is_dir():
         raise ValueError("Expected a local Git checkout")
@@ -94,12 +94,17 @@ def stage(repo, out):
         if process.wait():
             raise RuntimeError("Cannot export pinned upstream commit")
     overlay(out)
+    if factory_profile:
+        from factory_profile import apply_profile
+        apply_profile(out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--factory-profile", action="store_true",
+                        help="Stage for the 15-partition factory layout without external assets or upgrades")
     args = parser.parse_args()
-    stage(args.upstream, args.output)
+    stage(args.upstream, args.output, factory_profile=args.factory_profile)
     print(f"Prepared {PIN}. No compilation, flash or device access.")

@@ -24,6 +24,8 @@ jobs:
           c++ -std=c++11 -Wall -Wextra -Werror tests/render_test.cpp -o "$RUNNER_TEMP/render-test"
           "$RUNNER_TEMP/render-test"
           python -B tests/test_overlay.py -v
+          python -B tests/test_factory_profile.py -v
+          python -B tests/test_verify_factory.py -v
       - name: Test model selection, bilingual turns and playback with fixtures
         working-directory: server
         run: |
@@ -67,7 +69,8 @@ jobs:
         run: |
           source "$IDF_PATH/export.sh"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/upstream"
-          python -B project/firmware/passport3d/prepare.py upstream staged
+          PASSPORT_UPSTREAM="$GITHUB_WORKSPACE/upstream" python -B project/firmware/passport3d/tests/test_factory_profile.py -v
+          python -B project/firmware/passport3d/prepare.py --factory-profile upstream staged
           cd staged
           python scripts/build.py --list-boards --json > "$RUNNER_TEMP/boards.json"
           python - "$RUNNER_TEMP/boards.json" <<'PY'
@@ -103,21 +106,29 @@ jobs:
             )
           done
           diff -u "$RUNNER_TEMP/upstream.json" "$RUNNER_TEMP/staged.json"
-      - name: Compile AI Passport for ESP32-C3 and checksum the development image
+      - name: Compile and verify the untested app-only development image
         working-directory: staged
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py folotoy/ai-passport --name ai-passport
+          python scripts/build.py folotoy/ai-passport --name ai-passport --language zh-TW
           test -s build/merged-binary.bin
-          mkdir "$GITHUB_WORKSPACE/firmware-artifact"
-          cp build/merged-binary.bin "$GITHUB_WORKSPACE/firmware-artifact/"
-          cd "$GITHUB_WORKSPACE/firmware-artifact"
-          sha256sum merged-binary.bin > SHA256SUMS
+          out="$GITHUB_WORKSPACE/firmware-artifact"
+          mkdir "$out"
+          printf '%s\n' "禁止刷入。僅供開發檢查，未驗證開機、資料保留或還原。" \
+            "DO NOT FLASH. Untested app only. Source: $GITHUB_SHA" > "$out/WARNING.txt"
+          python -B ../project/firmware/passport3d/verify_factory.py >> "$out/WARNING.txt"
+          cat "$out/WARNING.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          cp build/xiaozhi.bin "$out/app-only-untested.bin"
+          cmp build/xiaozhi.bin "$out/app-only-untested.bin"
+          cd "$out"
+          sha256sum app-only-untested.bin > SHA256SUMS
           sha256sum -c SHA256SUMS
-          printf '%s\n' "Source: $GITHUB_SHA" "Untested on hardware. Do not flash this merged image to a configured device." > WARNING.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: AI-Passport-橘色小芽-8-bit-untested-${{ github.sha }}
-          path: firmware-artifact/
+          name: AI-Passport-橘色小芽-8-bit-app-only-untested-${{ github.sha }}
+          path: |
+            firmware-artifact/app-only-untested.bin
+            firmware-artifact/SHA256SUMS
+            firmware-artifact/WARNING.txt
           if-no-files-found: error
           retention-days: 3
