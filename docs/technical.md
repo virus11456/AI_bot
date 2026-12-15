@@ -40,3 +40,37 @@ server/setup_keys.py NEW_PRIVATE_FOLDER DNS_HOSTNAME 只在新資料夾建立專
 - [Arduino ESP32](https://github.com/espressif/arduino-esp32/tree/3.3.12)
 - [Whisper 模型](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/whisper/index.html)
 - [Kokoro 中英文合成語音](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_1.html)
+
+## 模擬裝置連線
+
+不需要 USB 或實機。先按首頁設定 Python 環境、模型與字型。在專案根目錄執行以下兩個指令，第一項只測協定，不需要模型。
+
+```sh
+python server/test_device_client.py -v
+python server/replay_gateway.py
+```
+
+第二項在 127.0.0.1 隨機埠啟動獨立的 Gateway，使用臨時測試憑證和密鑰。它只重播測試問題的固定答案，仍會做語音辨識、排版和合成。另開終端機，進入同一專案並啟用虛擬環境，執行畫面印出的指令。再把末尾的 `tests/tw.aiff out-tw` 改成 `tests/en.aiff out-en` 測英文。每次指定一個新的輸出目錄。測完按 Ctrl+C 停止服務並清除臨時配對資料。
+
+### 連到已核准的測試服務
+
+客戶端只需要由可信管道取得的 `host`、`ca.pem` 和 `device.hex`。請將它們放在儲存庫外的私人目錄，不要複製伺服器私鑰。下例假設已將該目錄路徑設為 `DEVICE_DIR`，並且同一台主機的回送位址已有測試服務。**連到一般 gateway.py 會呼叫 GPT 並計入用量。**
+
+```sh
+python server/device_client.py --connect 127.0.0.1 --port 9443 "$DEVICE_DIR" tests/tw.aiff out-tw-live
+```
+
+`--connect` 和 `--port` 只指定 TCP 目的地，預設為 `127.0.0.1:9443`。TLS 一律使用配對檔 `host` 的名稱與 `ca.pem` 驗證伺服器。收到每次連線的隨機挑戰後，客戶端計算 HMAC，只有服務接受才傳送音訊。遇到忙線或限流時不自動重送。
+
+輸入長度為 0.35 至 19 秒，轉成 16 kHz 單聲道 PCM，每包最多 640 個取樣，直接送完。輸出包含 `reply.wav` 和每頁 224 × 96 的 `captions-*.png`。畫面顯示表情編號、頁數、音訊秒數和送完提問至收完回覆的秒數。這項測試沒有模擬收音節奏、停頓偵測或喇叭播放。驗收轉錄與 GPT 使用情形仍需從測試主機確認。
+
+### 2026-12-15 Linux 本機測試紀錄
+
+使用 Python 3.12、指定版本套件和通過 SHA-256 驗證的模型。以下是單次測量，沒有 GPT 耗時、外網傳輸或 VPS 資源限制。`test_voice.py` 全程約 32.36 秒，程序尖峰常駐記憶體約 1,047 MiB。6 項通訊測試涵蓋雙頁字幕、錯誤主機名、錯誤密鑰、忙線、無效標頭與截斷音訊。
+
+| 語音辨識結果 | 整合測試延遲 | 獨立客戶端延遲 | 獨立客戶端收到的音訊 |
+| --- | ---: | ---: | ---: |
+| 為什麼海水是鹹的? | 15.29 秒 | 13.50 秒 | 6.02 秒 |
+| Why is the sky blue? | 9.28 秒 | 8.90 秒 | 4.63 秒 |
+
+每輪各一頁字幕，兩次產生的對應 PNG 逐位元組一致，已目視檢查。兩次合成的 WAV 取樣有差異，中文相差 48 個取樣，英文相差 4 個取樣。英文兩次重新辨識均符合字幕，包含 molecules。中文重新辨識將「河流」寫成「和流」、「鹽分」寫成「延分」等，尚不能判斷是否有發音問題。需人工試聽。停止重播服務後已確認臨時密鑰目錄被清除。
