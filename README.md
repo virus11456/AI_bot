@@ -4,7 +4,7 @@
 
 ## 接手進度
 
-**2026-12-15 · 0.1 測試版**　Mac 已跑通中英文語音問答，ESP32-C3 程式已編譯。**新版尚未部署到 VPS，也沒有刷入實機。** 本輪從 [40dfe19](https://github.com/virus11456/AI_bot/commit/40dfe1918bb6704cc73720f2809a8f35e94f012f) 接手，已新增模擬裝置並完成 Linux 本機離線測試。後續請以最新的 `main` 為準。
+**2026-12-15 · 0.1 測試版**　Mac 已跑通中英文語音問答，ESP32-C3 程式已編譯。**新版尚未部署到 VPS，也沒有刷入實機。** 已完成 Linux 模擬裝置測試，並從 [9c94a5a](https://github.com/virus11456/AI_bot/commit/9c94a5a56e2f64456276364b1f3edf250862ba5e) 接續改善模型安裝與驗證。後續請以最新的 `main` 為準。
 
 > **下一步仍是 VPS 唯讀檢查。** 尚待私人管道確認指定主機與既有低權限連線方式。保留現用小智韌體、橘色小芽、音色與原有服務。使用者要求先完成測試，暫不替換。未另行確認前，請勿刷機、切換正式服務、開放外網入口、改 SSH 或重啟主機。
 
@@ -21,6 +21,7 @@
 - [x] **語音問答**　Mac 用兩段合成問題實際呼叫 GPT，中文和英文均收到回答、字幕與合成音訊。另補英文複數發音，重播測試確認能辨識出「molecules」。公開測試素材為重新合成的提問，已通過離線測試。
 - [x] **連線與錯誤處理**　本機模擬 USB 配對與 TLS 連線，測過錯誤密鑰、忙線、靜音、過大封包、每分鐘限制及 GPT 故障。故障時不轉回小智。測試未涵蓋真實 USB、手機網路或公開服務。
 - [x] **[模擬裝置](docs/technical.md#模擬裝置連線)**　客戶端可指定 TCP 位址與連接埠，依配對資料驗證 TLS 主機名。Linux 本機通過 6 項協定測試及中英文離線整合測試。另以獨立程序連到只監聽本機的重播服務，兩種語言均收到完整 WAV 與字幕。中文回覆重新辨識時有同音字差異，待人工試聽。本輪未呼叫 GPT，尚未連到 VPS。
+- [x] **模型檢查**　可離線核對已安裝的 Whisper 和 Kokoro。下載中斷後重跑，會保留通過檢查的模型，只下載缺少的模型。安裝與損壞檢查通過 6 項離線測試。
 - [x] **裝置程式**　程式包含 23 組像素動畫、按鍵收音及播音、音量、待機調暗和兩組 2.4 GHz Wi-Fi 輪替重連邏輯。已通過編譯及映像校驗，15 個分區與原廠檔案一致。編譯器對 `recovery` 名稱有警告，詳見[編譯紀錄](docs/technical.md#測試與重建)。硬體行為仍待實測。
 
 ### 待辦與驗收順序
@@ -56,11 +57,13 @@
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r server/requirements.txt
+python server/check_runtime.py
 export MODEL_DIR="$PWD/models"
 export FONT_PATH=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 export FONT_INDEX=3
-# 只在首次安裝時下載模型，已安裝時跳過這一步
+# 首次安裝或下載中斷後執行。兩個模型都已安裝時可改用下一行的離線檢查
 python server/models.py "$MODEL_DIR"
+# 只檢查本機檔案時用 python server/models.py --check "$MODEL_DIR"
 python server/test_voice.py tests/tw.aiff tests/en.aiff
 ```
 

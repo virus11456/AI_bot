@@ -14,11 +14,15 @@ AI Passport → 加密語音 → 自有主機 Whisper Base 語音轉文字 → �
 
 ## 測試與重建
 
-在獨立 Python 3.12 虛擬環境安裝 server/requirements.txt，使用 server/models.py NEW_MODEL_DIR 下載兩個模型。下載工具依測試檔的 SHA-256 驗證。設定 MODEL_DIR、FONT_PATH 及 FONT_INDEX（Linux 可使用 NotoSansCJK-Regular.ttc 的繁中索引 3）。在此目錄執行
+在獨立 Python 3.12 虛擬環境安裝 server/requirements.txt，使用 `python server/models.py "$MODEL_DIR"` 安裝兩個模型。下載工具依測試檔的 SHA-256 驗證。設定 MODEL_DIR、FONT_PATH 及 FONT_INDEX（Linux 可使用 NotoSansCJK-Regular.ttc 的繁中索引 3）。在專案根目錄執行
 
     python server/test_voice.py tests/tw.aiff tests/en.aiff
 
 預設只在本機隨機埠建立短暫 TLS 連線，使用兩句實測回答重播。加入 --live 會向 GPT 送出兩個新請求，需要已登入且相容的 Codex CLI。測試通過項目包括模擬 USB 配對、無效網路欄位、錯誤密鑰、忙線、靜音、過大封包、GPT 故障不轉送、兩種語言、字幕與每分鐘限制。測試使用合成提問。
+
+若虛擬環境曾被搬移或載入套件時發生錯誤，先用 `python server/check_runtime.py` 比對指定版本與已安裝套件的本機 SHA-256 紀錄。檢查涵蓋 requirements.txt 列出的套件與 sherpa-onnx-core，不需載入原生擴充模組。這能找出部分損壞，不驗證套件來源或所有間接依賴。若檢查失敗，建議用新虛擬環境重裝指定版本再測。
+
+可用 `python server/models.py --check "$MODEL_DIR"` 離線檢查，這個指令不建立目錄也不下載檔案。安裝程式先核對官方壓縮檔的 SHA-256，解壓後再核對檔案清單與每個檔案的內容。檢查包含檔名，請勿在模型子目錄內加入其他檔案。檢查不符時會停止並保留現況。先排除額外檔案，若模型損壞，請改用新的空目錄重新安裝，驗證後再將測試環境的 `MODEL_DIR` 指向該目錄。若只是下載中斷，可用原目錄重跑安裝，已驗證的完整模型不會重下載。用 `python server/test_models.py -v` 可離線測試安裝流程。
 
 裝置端使用 Arduino CLI 1.6、Arduino ESP32 3.3.12、FoloToyAIPassport 0.1.0、Adafruit ST7735 and ST7789 1.12.0、GFX 2.0.1 與 BusIO 1.17.4。sprites.h 已內含橘色小芽的 23 組動畫。僅編譯的命令如下，先安裝對應函式庫。
 
