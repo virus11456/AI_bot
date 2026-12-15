@@ -77,7 +77,38 @@ python3.12 -I -S tools/verify-xiaozhi.py "$XIAOZHI_SOURCE"
 
 第二項使用 [90242ce](https://github.com/xinnan-tech/xiaozhi-esp32-server/tree/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server) 的載入程式、對話類別與模型基底類別。只複製這三個檔案至臨時目錄並核對 SHA-256，模擬日誌、聲紋常數和 Codex CLI。測試不讀取現用主機的配置，不啟動社群版服務，也不發出 GPT 請求。
 
-2026-12-15 本機實測通過六項單元測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
+2026-12-15 本機實測通過八項單元測試和上述載入驗證。中文兩輪、英文兩輪、一次故障與另開新對話共呼叫模擬 CLI 六次。已確認上下文截取、故障不切換其他模型、新對話隔離及輸出不含表情標籤。尚未接入實際辨識、語音合成、真實 GPT 或實機。
+
+### 小智問答與播音佇列
+
+沿用上方的 `XIAOZHI_SOURCE`，執行以下指令。測試使用 Python 3.12 標準函式庫，不需下載模型或提供憑證。
+
+```sh
+python3.12 -I -S tools/verify-xiaozhi.py --speech "$XIAOZHI_SOURCE"
+```
+
+2026-12-15 已核對 17 個上游檔案的 SHA-256，從 [startToChat](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/handle/receiveAudioHandle.py#L43-L106) 輸入合成的辨識文字，經過社群版的意圖判斷、對話、GPT 模組、分句、[豆包請求組裝](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/core/providers/tts/doubao.py#L23-L89)和字幕流程。測試逐輪執行，模擬 CLI、HTTP 回覆、音訊編碼與裝置連線，未測收音、真實合成、同時提問或中途打斷。
+
+| 測試情境 | 本機確認結果 |
+| --- | --- |
+| 中文和英文各兩輪 | 每題呼叫模擬 CLI 一次，帶入最近兩組完整問答。問題與回答均無測試聲紋姓名或表情代碼 |
+| 播音與字幕 | 每段請求使用指定的「灣灣小何」代碼，字幕與送合成的分句相符。上游會去掉分句首尾的部分標點 |
+| CLI 故障及下一輪 | 故障時送出預設提示，沒有重播舊答。上一個問題沒有回答，下一輪從空白上下文恢復 |
+| 明確說「再見」 | 命中本次測試指定的結束指令，不呼叫 GPT 或送出合成請求 |
+
+[上游設定](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/90242ce4876eb2eceecff0345defd0060ca5a1f9/main/xiaozhi-server/config.yaml#L793-L811) 的 `DoubaoTTS.voice` 預設為 `BV001_streaming`。「灣灣小何」出現在說明註解。本次只在測試配置明確選用 `zh_female_wanwanxiaohe_moon_bigtts`。若日後在隔離環境試聽，需核對生效的 TTS 類型及 `private_voice`，此欄位有值時優先於 `voice`。保留現用智能體的音色設定。
+
+### 單獨驗證真實 GPT
+
+下方指令會使用當前帳號的 Codex 額度，送出一個固定問題。僅在已登入且允許呼叫 GPT 的測試主機上從儲存庫根目錄執行。無須提供小智帳號、安裝模型或接上裝置。
+
+```sh
+python3.12 -S -c "from server.sprout_gpt.brain import ask; print(ask('為什麼海水是鹹的？'))"
+```
+
+2026-12-15 雲端開發環境的 `codex login status` 顯示已登入，首次實測超過 37 秒。帶入環境既有的代理與 CA 設定後收到 HTTP 401，CLI 回報無法更新登入。未更動登入設定，沒有驗證本環境的真實 GPT 回答。這項測試獨立於先前的 Mac 結果及尚未重測的 VPS。
+
+[文字模組](../server/sprout_gpt/brain.py) 允許 CLI 繼承 HTTP、HTTPS、NO_PROXY 及 CA 相關設定，未傳入整份服務環境。CLI 失敗時，已知的 401 訊息對應 `GPTLoginError`，超過 37 秒對應 `GPTTimeoutError`。其他未辨識的 CLI 錯誤維持通用提示。程式不輸出 CLI 原始診斷。若要分享測試結果，只需記錄錯誤類別，請勿提交任何登入檔或原始日誌。
 
 ### 隔離環境的設定範例
 
@@ -91,6 +122,7 @@ selected_module:
 LLM:
   SproutGPT:
     type: sprout_gpt
+system_error_response: "目前無法取得回答，請稍後再試。"
 ```
 
 - 這份範例停用工具意圖與持久記憶，僅測一般問答。需要裝置操作、MCP 或自訂角色時，需另外評估。語音後端提供的系統提示和長期記憶不會自動移植。

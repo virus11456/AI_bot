@@ -3,13 +3,14 @@ import importlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
 from unittest.mock import patch
 
-from sprout_gpt.brain import ask as real_ask
+from sprout_gpt.brain import GPTLoginError, GPTTimeoutError, ask as real_ask
 
 
 def message(role, content):
@@ -71,6 +72,34 @@ class ProviderTest(unittest.TestCase):
         self.ask.side_effect = None
         self.assertEqual(self.answer(dialogue), ["Hello!"])
         self.assertEqual(self.ask.call_count, 2)
+
+    def test_cli_login_error_is_redacted_and_environment_limited(self):
+        with patch("sprout_gpt.brain.subprocess.Popen") as launch, patch.dict(
+            os.environ, {"HTTPS_PROXY": "http://proxy.invalid", "PRIVATE_KEY": "secret"}
+        ):
+            proc = launch.return_value
+            proc.returncode = 1
+            proc.communicate.return_value = (None, b"unexpected status 401 Unauthorized: secret")
+            with self.assertRaises(GPTLoginError) as error:
+                real_ask("Hello")
+            self.assertEqual(str(error.exception), "GPT authentication failed")
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["HTTPS_PROXY"], "http://proxy.invalid")
+            self.assertNotIn("PRIVATE_KEY", env)
+            proc.communicate.return_value = (None, b"spoken question as JSON: 401 Unauthorized")
+            with self.assertRaisesRegex(RuntimeError, "^GPT unavailable$"):
+                real_ask("Hello")
+
+    def test_cli_timeout_stops_child_and_hides_diagnostics(self):
+        with patch("sprout_gpt.brain.subprocess.Popen") as launch, \
+                patch("sprout_gpt.brain.os.killpg") as kill:
+            proc = launch.return_value
+            proc.communicate.side_effect = [subprocess.TimeoutExpired("cmd", 37), (None, b"secret")]
+            with self.assertRaises(GPTTimeoutError) as error:
+                real_ask("Hello")
+            self.assertEqual(str(error.exception), "GPT timed out")
+            kill.assert_called_once()
+            self.assertEqual(proc.communicate.call_count, 2)
 
     def test_cli_invoked_once_per_turn(self):
         # PATH, HOME and the fake executable exist only for the duration of this test.

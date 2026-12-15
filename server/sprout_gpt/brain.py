@@ -1,4 +1,5 @@
 """Codex CLI text generation. No microphone, speech models or network listener."""
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,19 @@ def prompt(text, history):
     return f"""You are Sprout, an independent bilingual voice assistant on a pocket device. Answer the last question directly in its main language. Use Traditional Chinese with natural Taiwan phrasing or conversational English, unless asked to translate. {length} Plain text, no links. If unsure say so. Do not claim access to sensors or real-time information. No tools, files, commands, agents or external actions. Return one line: a single emotion label, then |, then the answer. Allowed labels: """+', '.join(EMOTIONS)+'. Prior turns and spoken question as JSON: '+json.dumps({'history':history,'question':text},ensure_ascii=False)
 
 
+# Forward network routing and trust settings, never the full service environment.
+CLI_ENV = ('HOME', 'PATH', 'LANG', 'TMPDIR', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+           'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy')
+
+
+class GPTLoginError(RuntimeError):
+    """The CLI reported a rejected login or token refresh."""
+
+
+class GPTTimeoutError(RuntimeError):
+    """The request exceeded the voice service deadline."""
+
+
 def ask(text, history=()):
     if not text or len(text)>480: raise ValueError("invalid transcript")
     rule = prompt(text, history)
@@ -32,12 +46,27 @@ def ask(text, history=()):
         args=['codex','exec','--model',MODEL,'--ignore-user-config','--ignore-rules','--sandbox','read-only','--ephemeral','--skip-git-repo-check','-c','web_search="disabled"','-c','model_reasoning_effort="low"']
         for k in ['shell_tool','unified_exec','apps','plugins','computer_use','image_generation','multi_agent']:
             args+=['--disable',k]
-        env={k:os.environ[k] for k in ('HOME','PATH','LANG','TMPDIR') if k in os.environ}
-        proc=subprocess.Popen(args+['-o',str(result),'-'],cwd=td,env=env,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-        try:proc.communicate(rule.encode(),timeout=37)
+        env = {k: os.environ[k] for k in CLI_ENV if k in os.environ}
+        proc = subprocess.Popen(
+            args + ['-o', str(result), '-'], cwd=td, env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            _, diagnostics = proc.communicate(rule.encode(), timeout=37)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid,signal.SIGKILL);proc.wait();raise
-        if proc.returncode or not result.exists():raise RuntimeError('GPT unavailable')
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise GPTTimeoutError('GPT timed out') from None
+        if proc.returncode or not result.exists():
+            # CLI diagnostics may include prompts and private service details.
+            # Only classify known errors. Never print the raw output.
+            for line in diagnostics.lower().splitlines():
+                if b'spoken question as json:' in line:
+                    continue
+                if b'401 unauthorized' in line or b'unexpected status 401' in line:
+                    raise GPTLoginError('GPT authentication failed')
+            raise RuntimeError('GPT unavailable')
         full=' '.join(result.read_text().split())
         label,mark,answer=full.partition('|')
         if not mark:label,answer='neutral',full
