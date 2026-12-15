@@ -93,6 +93,41 @@ class WakeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             verify_factory.verify(root, wake_word=True)
 
+    def test_manifest_version(self):
+        path = self.sr / "idf_component.yml"
+        for manifest in (
+            'version: "2.4.7"\n',
+            "version: '2.4.7'\n",
+            "version: 2.4.7\r\n",
+            "version :   2.4.7  # package\ndescription: fixture\n",
+            "dependencies:\n  example:\n    version: 1.0.0\nversion: 2.4.7\n",
+        ):
+            with self.subTest(manifest=manifest):
+                path.write_text(manifest)
+                self.assertEqual(wake_model.pack(self.sr), (self.blob, "fake license"))
+        for manifest in (
+            "", "# version: 2.4.7", "dependencies:\n  example:\n    version: 2.4.7",
+            "version: 2.4.6", "version: 2.4.70", "version: 2x4x7",
+            "version: 2.4.7-rc1", "version: 2.4.7+local", "version: 2.4.7#suffix",
+            "version: '2.4.7\"", 'version: "2.4.7" more', "version: 2.4.7\n  extra",
+            "version: 2.4.7\nversion: 2.4.7", "version: 2.4.7\nversion : 2.4.8",
+            "version: 2.4.8\nversion: '2.4.7'", 'version: 2.4.7\n"version": 2.4.8',
+            "version: 2.4.7\n!!str version: 2.4.8",
+            "version: 2.4.7\n? version\n: 2.4.8",
+            'version: 2.4.7\n"ver\\u0073ion": 2.4.8',
+            "version: 2.4.7\n---\ndescription: second document",
+            "description: first document\n...\n---\nversion: 2.4.7",
+            "version: 2.4.7\n<<: {version: 2.4.8}",
+            "'version': 2.4.7",
+        ):
+            path.write_text(manifest)
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, r"ESP-SR 2\.4\.7"):
+                wake_model.pack(self.sr)
+        path.write_text("version: 2.4.7\n")
+        (self.sr / "LICENSE").write_bytes(b"fake license\n")
+        with self.assertRaisesRegex(ValueError, "license"):
+            wake_model.pack(self.sr)
+
     def test_model_and_dependency_rejection(self):
         for path, reason in ((self.sr / "idf_component.yml", "2.4.7"),
                              (self.sr / "LICENSE", "license"),
