@@ -1,0 +1,56 @@
+# Local settings, network credentials and authentication
+.env
+.env.*
+.codex/
+.auth/
+auth.json
+**/credentials/
+**/private/
+**/keys/
+**/secrets/
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+device.hex
+host
+secrets.h
+wifi*.h
+*.service
+
+# Firmware, flash dumps and build output
+*.bin
+*.elf
+*.map
+*.hex
+*.uf2
+*.zip
+build/
+out/
+backups/
+.pio/
+.arduino*/
+
+# Local Python environment and model weights
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+models/
+sherpa-onnx-whisper-*/
+kokoro-int8-*/
+*.onnx
+*.tar.bz2
+
+# Runtime recordings and generated subtitles
+*.log
+*.wav
+*.mp3
+*.aiff
+!tests/en.aiff
+!tests/tw.aiff
+captions-*.png
+.DS_Store
