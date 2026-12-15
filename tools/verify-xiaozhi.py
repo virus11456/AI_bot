@@ -1,16 +1,19 @@
 """Check a local xiaozhi-esp32-server checkout without starting its services."""
 import argparse
 import asyncio
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import difflib
 import hashlib
 import json
 import io
 import os
 from pathlib import Path
+import runpy
 import shlex
+import socket
 import sys
 import tempfile
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -38,34 +41,70 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text('happy|' + (root / 'answer')
 # insertions drive the isolated tests and the optional reviewable patch.
 HOOKS = {
     'core/handle/receiveAudioHandle.py': [
-        ('    conn.executor.submit(conn.chat, actual_text, depth=0, speaker=speaker)', '''    selected = conn.config.get("selected_module", {})
+        ('    intent_handled = await handle_user_intent', '''    ticket = None
+    selected = conn.config.get("selected_module", {})
     if (hasattr(conn.llm, "start_sprout") and conn.intent_type == "nointent"
             and selected.get("Memory") == "nomem" and selected.get("TTS") == "DoubaoTTS"
             and conn.tts.delete_audio_file and not conn.calling):
+        ticket = conn.sprout_request = object()
+'''),
+        ('    await send_stt_message(conn, actual_text)', '''    if ticket is not None and ticket is not conn.sprout_request:
+        return
+'''),
+        ('    # 准备开始新会话', '''    if ticket is not None and ticket is not conn.sprout_request:
+        return
+'''),
+        ('    conn.executor.submit(conn.chat, actual_text, depth=0, speaker=speaker)', '''    if ticket is not None:
         conn.llm.start_sprout(conn, actual_text)
         return
 ''')],
     'core/handle/abortHandle.py': [
-        ('    conn.clear_queues()', '''    if hasattr(conn, "sprout_speech"):
+        ('    conn.clear_queues()', '''    if hasattr(conn, "sprout_request"):
+        conn.sprout_request = None
+    if hasattr(conn, "sprout_speech"):
         conn.sprout_speech.abort()
 ''')],
     'core/connection.py': [
-        ('            # 清理 VAD 连接资源', '''            if hasattr(self, "sprout_speech"):
+        ('            # 清理 VAD 连接资源', '''            if hasattr(self, "sprout_request"):
+                self.sprout_request = None
+            if hasattr(self, "sprout_speech"):
                 self.sprout_speech.abort(close=True)
 ''')],
     'core/handle/sendAudioHandle.py': [
+        ('    end_prompt_str = conn.config.get', '''    ticket = getattr(conn, "sprout_request", None)
+'''),
+        ('    await send_tts_message(conn, "start")\n    # 发送start消息', '''    if ticket is not None and ticket is not conn.sprout_request:
+        return
+'''),
+        ('    conn.client_is_speaking = True', '''    if ticket is not None and ticket is not conn.sprout_request:
+        return
+'''),
         ('    # 发送句子开始消息', '''    if audios and hasattr(conn, "sprout_speech"):
         conn.sprout_speech.mark_audio(sentence_id)
 '''),
         ('\n\nasync def send_stt_message', '''    if state == "stop" and hasattr(conn, "sprout_speech"):
         conn.sprout_speech.finish(current_sentence_id)
 ''')],
+    'core/providers/tts/doubao.py': [
+        ('        try:\n            resp = requests.post(', '''        speech = getattr(self.conn, "sprout_speech", None)
+        sid = getattr(self, "current_sentence_id", None)
+        if speech is not None and sid and output_file is None:
+            if sid != self.conn.sentence_id:
+                return None
+            if sid == speech.sentence_id:
+                return await speech.synthesize(sid, self, request_json)
+''')],
     'core/providers/tts/base.py': [
         ('                    audio_bytes = asyncio.run(self.text_to_speak(text, None))\n'
          '                    if audio_bytes:\n                        # 使用原始文本用于显示/上报',
-         '''                    if (hasattr(self.conn, "sprout_speech")
-                            and self.current_sentence_id != self.conn.sentence_id):
-                        return
+         '''                    speech = getattr(self.conn, "sprout_speech", None)
+                    if speech is not None:
+                        if self.current_sentence_id != self.conn.sentence_id:
+                            return
+                        if self.current_sentence_id == speech.sentence_id:
+                            if max_repeat_time < 5:  # Never replay a potentially billed POST.
+                                speech.fail_audio(self.current_sentence_id)
+                                return
 '''),
         ('                        # 使用原始文本用于显示/上报\n                        self.tts_audio_queue.put',
          '''                        if (hasattr(self.conn, "sprout_speech")
@@ -200,11 +239,29 @@ def speech_doubles():
     modules = {name: Mock() for name in unused.split()}
     modules['core.handle.helloHandle'] = SimpleNamespace(
         checkWakeupWords=AsyncMock(return_value=False))
-    modules['requests'] = SimpleNamespace(post=Mock())
+    modules['requests'] = SimpleNamespace(post=Mock(side_effect=AssertionError('Unexpected synchronous TTS')))
     return modules
 
 
-def check_api_speech(root):
+@contextmanager
+def connection_loop():
+    # The production WebSocket loop runs independently from the TTS worker.
+    # Fail promptly if the runtime cannot wake asyncio across threads.
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(b'x')
+    loop = asyncio.new_event_loop()
+    worker = Thread(target=loop.run_forever)
+    worker.start()
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        worker.join()
+        loop.close()
+
+
+def check_api_speech(root, loop, slow_test, fetch_audio):
     # Exercise the same six speech turns with the API enabled. No real credentials.
     def accept(method, path, *, body, headers):
         assert (method, path) == ('POST', '/v1/responses')
@@ -235,16 +292,40 @@ def check_api_speech(root):
     with patch.dict(os.environ, settings), patch('http.client.HTTPSConnection') as connect:
         connect.return_value.request.side_effect = accept
         connect.return_value.getresponse.side_effect = reply
-        conn = check_speech(root)
+        conn = check_speech(root, loop)
         assert connect.call_count == 6
         check_interrupt(root, conn, connect.return_value, reply)
+        if slow_test:
+            from core.providers.llm.sprout_gpt import synthesis
+            with patch.object(synthesis, 'fetch_audio', fetch_audio):
+                slow_test(root, conn)
+
+
+async def check_early_abort(conn, phase):
+    from core.handle.abortHandle import handleAbortMessage
+    from core.handle.receiveAudioHandle import startToChat
+
+    states = []
+
+    async def send(payload):
+        message = json.loads(payload)
+        event = message.get('state', message['type'])
+        states.append(event)
+        if event == phase:
+            await handleAbortMessage(conn)
+
+    with patch.object(conn.websocket, 'send', send):
+        await startToChat(conn, '打斷測試')
+    expected = ['stt', 'stop'] if phase == 'stt' else ['stt', 'start', 'stop']
+    assert states == expected and conn.client_abort and not conn.client_is_speaking, states
+    assert conn.tts.tts_text_queue.empty() and conn.sprout_speech.active is None
 
 
 def check_interrupt(root, conn, transport, normal_reply):
     """Hold the final API event back until XiaoZhi has synthesized one phrase."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    import requests
+    from core.providers.llm.sprout_gpt import synthesis
     from core.handle.abortHandle import handleAbortMessage
     from core.handle.receiveAudioHandle import startToChat
     from core.handle import sendAudioHandle
@@ -253,7 +334,13 @@ def check_interrupt(root, conn, transport, normal_reply):
     ready, released = Event(), Event()
     conn.report_queue = None
     conn.client_listen_mode = 'auto'
-    requests.post.reset_mock()
+    conn.clearSpeakStatus()  # The preceding local exit used a mocked close.
+    before = (root / 'calls').read_bytes()
+    for phase in ('stt', 'start'):
+        asyncio.run(check_early_abort(conn, phase))
+    assert before == (root / 'calls').read_bytes()
+    print('PASS abort during transcript and speech-start delivery, no GPT request')
+    synthesis.fetch_audio.reset_mock()
     history = list(conn.sprout_speech.history)
     (root / 'answer').write_text('先說這句。舊的尾句。')
     first = normal_reply()
@@ -276,8 +363,8 @@ def check_interrupt(root, conn, transport, normal_reply):
         assert ready.wait(3)
         old_id = conn.sentence_id
         conn.tts.tts_text_priority_thread()
-        assert not released.is_set() and requests.post.call_count == 1
-        assert json.loads(requests.post.call_args.args[1])['request']['text'] == '先說這句'
+        assert not released.is_set() and synthesis.fetch_audio.call_count == 1
+        assert synthesis.fetch_audio.call_args.args[1]['request']['text'] == '先說這句'
         assert not conn.tts.tts_audio_queue.empty()
         assert conn.tts.get_tts_text(old_id) is None
 
@@ -296,7 +383,7 @@ def check_interrupt(root, conn, transport, normal_reply):
     assert json.loads((root / 'calls').read_text().splitlines()[-1]) == {
         'question': '新問題', 'history': history}
     conn.tts.tts_text_priority_thread()
-    assert [json.loads(c.args[1])['request']['text'] for c in requests.post.call_args_list] == [
+    assert [c.args[1]['request']['text'] for c in synthesis.fetch_audio.call_args_list] == [
         '先說這句', '新的回答']
     asyncio.run(handleAbortMessage(conn))
     assert list(conn.sprout_speech.history) == history
@@ -309,19 +396,19 @@ def check_interrupt(root, conn, transport, normal_reply):
     conn.executor = SimpleNamespace(submit=lambda fn, *a, **kw: fn(*a, **kw))
     (root / 'answer').write_text('It is 3.5 percent. Try water.')
     asyncio.run(startToChat(conn, 'How much?'))
-    requests.post.reset_mock()
-    requests.post.side_effect = [requests.post.return_value] + [TimeoutError()] * 5
+    synthesis.fetch_audio.reset_mock()
+    synthesis.fetch_audio.side_effect = [synthesis.fetch_audio.return_value] + [TimeoutError()]
     conn.tts.tts_text_priority_thread()
-    phrases = [json.loads(c.args[1])['request']['text'] for c in requests.post.call_args_list]
-    assert phrases == ['It is 3.5 percent'] + ['Try water'] * 5
+    phrases = [c.args[1]['request']['text'] for c in synthesis.fetch_audio.call_args_list]
+    assert phrases == ['It is 3.5 percent'] + ['Try water']
     while not conn.tts.tts_audio_queue.empty():
         asyncio.run(sendAudioHandle.sendAudioMessage(conn, *conn.tts.tts_audio_queue.get_nowait()))
     assert conn.sprout_speech.active is None and not conn.sprout_speech.history
     print('PASS English boundaries, decimal preservation and failed synthesis excluded from memory')
 
 
-def check_speech(root):
-    import requests
+def check_speech(root, loop):
+    from core.providers.llm.sprout_gpt import synthesis
     from core.connection import ConnectionHandler
     from core.handle.receiveAudioHandle import startToChat
     from core.handle import sendAudioHandle
@@ -331,7 +418,7 @@ def check_speech(root):
     from core.utils.modules_initialize import initialize_modules
 
     # Intercept HTTP before any speech leaves the test.
-    requests.post.return_value.json.return_value = {'data': 'YXVkaW8='}  # b'audio'
+    synthesis.fetch_audio.return_value = b'audio'
 
     def fake_encoder(audio, *, callback, **kwargs):
         assert audio == b'audio'
@@ -349,6 +436,7 @@ def check_speech(root):
     }
     # Bypass device setup. Drive the real handlers and queues one turn at a time.
     conn = ConnectionHandler.__new__(ConnectionHandler)
+    conn.loop = loop
     conn.logger = Mock()
     conn.config = config
     modules = initialize_modules(conn.logger, config, init_llm=True, init_tts=True, init_intent=True)
@@ -380,7 +468,7 @@ def check_speech(root):
         ('還在嗎？', '我在。', ['我在']),
     ]
     for index, (question, answer, phrases) in enumerate(turns, 1):
-        requests.post.reset_mock()
+        synthesis.fetch_audio.reset_mock()
         conn.websocket.send.reset_mock()
         if answer is None:
             (root / 'fail').touch()
@@ -398,7 +486,7 @@ def check_speech(root):
             history.append([question, answer])
 
         conn.tts.tts_text_priority_thread()
-        payloads = [json.loads(c.args[1]) for c in requests.post.call_args_list]
+        payloads = [c.args[1] for c in synthesis.fetch_audio.call_args_list]
         assert [p['request']['text'] for p in payloads] == phrases
         assert all(p['request']['text_type'] == 'plain' for p in payloads)
         assert all(p['audio']['voice_type'] == VOICE for p in payloads)
@@ -434,7 +522,14 @@ def main():
     parser.add_argument('source', type=Path, help='Path to main/xiaozhi-server at 90242ce')
     parser.add_argument('--speech', action='store_true', help='Exercise chat and TTS with simulated CLI and HTTP')
     parser.add_argument('--show-patch', action='store_true', help='Print the optional speech hooks as a git patch')
+    parser.add_argument('--slow-tts', action='store_true', help='Exercise delayed loopback HTTP with aiohttp')
     args = parser.parse_args()
+    slow_test = None
+    if args.slow_tts:
+        if not args.speech or args.show_patch:
+            parser.error('--slow-tts requires --speech without --show-patch')
+        import aiohttp  # Load before the isolated upstream import mocks.
+        slow_test = runpy.run_path(str(Path(__file__).with_name('slow_tts.py')))['check_slow_tts']
     modules = {
         'config.logger': Mock(),
         'core.utils.voiceprint_provider': SimpleNamespace(
@@ -451,8 +546,12 @@ def main():
                 patch.dict(sys.modules, modules), \
                 patch.dict(os.environ, {'HOME': tmp, 'PATH': tmp, 'TMPDIR': tmp}, clear=True):
             if args.speech:
-                check_speech(root)
-                check_api_speech(root)
+                from core.providers.llm.sprout_gpt import synthesis
+                fetch_audio = synthesis.fetch_audio
+                with connection_loop() as loop, patch.object(synthesis, 'fetch_audio'):
+                    check_speech(root, loop)
+                    check_api_speech(root, loop, slow_test, fetch_audio)
+                modules['requests'].post.assert_not_called()
             else:
                 check(root)
 

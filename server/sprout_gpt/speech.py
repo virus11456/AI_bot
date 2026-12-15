@@ -1,4 +1,5 @@
 """Per-connection speech turns for the pinned XiaoZhi standalone integration."""
+import asyncio
 from collections import deque
 import threading
 import time
@@ -6,6 +7,7 @@ import uuid
 
 from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
 
+from . import synthesis
 from .stream import Cancellation, Cancelled
 
 
@@ -21,6 +23,7 @@ class SpeechSession:
         self.active = None
         self.pending = None
         self.sentence_id = None
+        self.synthesis_job = None
 
     def _current(self, token):
         return self.active is token and self.sentence_id == self.conn.sentence_id
@@ -37,11 +40,14 @@ class SpeechSession:
             if self.active is None:
                 return
             token = self.active
+            job, self.synthesis_job = self.synthesis_job, None
             self.active = self.pending = None
             self.conn.tts.clear_tts_text(self.sentence_id)
             # Invalidate late TTS frames even after client_abort returns to False.
             if self.conn.sentence_id == self.sentence_id:
                 self.conn.sentence_id = uuid.uuid4().hex
+        if job is not None:
+            job.cancel()
         token.cancel()
 
     def start(self, text):
@@ -111,6 +117,38 @@ class SpeechSession:
                         # Drop any buffered, unfinished phrase before the error message.
                         self._put(SentenceType.FIRST)
                     self._error()
+
+    async def synthesize(self, sentence_id, tts, payload):
+        # XiaoZhi calls this from a TTS worker with a short-lived event loop.
+        # Keep network I/O on the connection loop, separate from GPT cancellation.
+        with self.lock:
+            if (not self.active or self.audio_failed or sentence_id != self.sentence_id
+                    or sentence_id != self.conn.sentence_id):
+                return None
+            task = synthesis.fetch_audio(tts.api_url, payload, tts.header, tts.tts_timeout)
+            try:
+                job = asyncio.run_coroutine_threadsafe(task, self.conn.loop)
+            except RuntimeError:
+                task.close()
+                self.audio_failed = True
+                return None
+            self.synthesis_job = job
+        try:
+            audio = await asyncio.wait_for(asyncio.wrap_future(job), timeout=tts.tts_timeout)
+        except asyncio.CancelledError:
+            return None
+        except Exception as exc:
+            self.fail_audio(sentence_id)
+            self.conn.logger.warning('Sprout synthesis failed: ' + type(exc).__name__)
+            return None
+        finally:
+            with self.lock:
+                if self.synthesis_job is job:
+                    self.synthesis_job = None
+        with self.lock:
+            if self.active and self.sentence_id == sentence_id == self.conn.sentence_id:
+                return audio
+        return None
 
     def fail_audio(self, sentence_id):
         with self.lock:
