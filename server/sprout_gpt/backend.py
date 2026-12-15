@@ -98,7 +98,7 @@ class XiaoZhiGPT:
         brain.brief_mode()
         self.name = os.getenv('SPROUT_XIAOZHI_BACKEND', 'codex')
         if self.name == 'codex':
-            self.model = brain.MODEL
+            self.model = brain.validate_codex_model(os.getenv('SPROUT_CODEX_MODEL', brain.MODEL))
         elif self.name == 'openai':
             self.model = os.getenv('SPROUT_OPENAI_MODEL', '')
             if not re.fullmatch(r'gpt-[a-zA-Z0-9._-]{1,80}', self.model):
@@ -111,13 +111,13 @@ class XiaoZhiGPT:
 
     def ask(self, text, history=()):
         if self.name == 'codex':
-            return brain.ask(text, history)
+            return brain.ask(text, history, model=self.model)
         answer, = _api_reply(self.model, self._key, text, history)
         return answer
 
     def stream(self, text, history, cancel):
         if self.name == 'codex':
-            _, answer = brain.ask(text, history, cancel=cancel)
+            _, answer = brain.ask(text, history, cancel=cancel, model=self.model)
             yield answer
         else:
             yield from _api_reply(self.model, self._key, text, history, cancel)

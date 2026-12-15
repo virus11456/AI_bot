@@ -1,0 +1,168 @@
+// Board-local LVGL view. See LICENSE for the upstream display and board license.
+#pragma once
+
+#include "application.h"
+#include "display/lcd_display.h"
+#include "sprout3d.h"
+
+#include <atomic>
+#include <cstring>
+#include <cstdlib>
+#include <esp_heap_caps.h>
+
+namespace passport {
+
+class SproutDisplay final : public SpiLcdDisplay {
+public:
+    using SpiLcdDisplay::SpiLcdDisplay;
+
+    void SetupUI() override {
+        SpiLcdDisplay::SetupUI();
+        DisplayLockGuard lock(this);
+        if (!lock || !emoji_box_ || !emoji_label_ || !emoji_image_ || timer_) return;
+
+        // A child of the original emoji container stays behind the caption bar and
+        // disappears with its parent during activation and image previews.
+        avatar_ = lv_image_create(emoji_box_);
+        if (!avatar_) return;
+        lv_obj_add_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_center(avatar_);
+        lv_obj_add_event_cb(avatar_, OnDelete, LV_EVENT_DELETE, this);
+        timer_ = lv_timer_create(OnTick, 125, this);
+        if (!timer_) lv_obj_delete(avatar_);
+    }
+
+    ~SproutDisplay() override {
+        // The ESP LVGL port uses an infinite wait for timeout zero. Never let
+        // a timer keep the address of a display that is being destroyed.
+        if (!Lock(0)) std::abort();
+        if (avatar_) lv_obj_delete(avatar_);
+        Unlock();
+    }
+
+    void SetChatMessage(const char* role, const char* content) override {
+        waiting_.store(role && !std::strcmp(role, "user") && content && *content);
+        SpiLcdDisplay::SetChatMessage(role, content);
+    }
+
+    void SetStatus(const char* status) override {
+        waiting_.store(false);
+        SpiLcdDisplay::SetStatus(status);
+    }
+
+    void SetEmotion(const char* emotion) override {
+        // Leave warnings, sleep, pairing and update icons to the upstream UI.
+        const char* icons[] = {"warning", "cancel", "cloud_off", "link", "download",
+                               "cloud_download", "sleepy", "robot_2"};
+        if (!emotion) return;
+        bool system = false;
+        for (const char* icon : icons) {
+            if (!std::strcmp(emotion, icon)) system = true;
+        }
+        // The port uses a recursive mutex. Retain it until the base UI has
+        // applied its visibility changes so the timer cannot race them.
+        DisplayLockGuard lock(this);
+        if (!lock) return;
+        system_ = system;
+        Restore();
+        SpiLcdDisplay::SetEmotion(emotion);
+    }
+
+private:
+    lv_obj_t* avatar_ = nullptr;
+    lv_timer_t* timer_ = nullptr;
+    lv_image_dsc_t image_{};
+    uint16_t* pixels_ = nullptr;
+    std::atomic<bool> waiting_{false};
+    bool system_ = false;
+    bool visible_ = false;
+    bool image_was_visible_ = false;
+    bool label_was_visible_ = false;
+
+    static void OnDelete(lv_event_t* event) {
+        auto* self = static_cast<SproutDisplay*>(lv_event_get_user_data(event));
+        if (self->timer_) lv_timer_delete(self->timer_);
+        self->timer_ = nullptr;
+        self->avatar_ = nullptr;
+        heap_caps_free(self->pixels_);
+        self->pixels_ = nullptr;
+        self->visible_ = false;
+    }
+
+    void Restore() {
+        if (!visible_) return;
+        lv_obj_add_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
+        if (image_was_visible_) lv_obj_remove_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+        if (label_was_visible_) lv_obj_remove_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+        visible_ = false;
+    }
+
+    // Defer the single framebuffer allocation until general startup is done.
+    // Leave a reserve for networking, audio and LVGL. This is a heuristic,
+    // not a measurement of peak heap consumption on a device.
+    bool Allocate() {
+        constexpr uint32_t bytes = 96 * 96 * sizeof(uint16_t);
+        constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        if (heap_caps_get_free_size(caps) < bytes + 48 * 1024) return false;
+        pixels_ = static_cast<uint16_t*>(heap_caps_malloc(bytes, caps));
+        if (!pixels_) return false;
+        image_.header.magic = LV_IMAGE_HEADER_MAGIC;
+        image_.header.cf = LV_COLOR_FORMAT_RGB565;
+        image_.header.w = 96;
+        image_.header.h = 96;
+        image_.header.stride = 96 * sizeof(uint16_t);
+        image_.data_size = bytes;
+        image_.data = reinterpret_cast<const uint8_t*>(pixels_);
+        return true;
+    }
+
+    static void OnTick(lv_timer_t* timer) {
+        // Called by LVGL, already serialized by the port. No network, audio
+        // operations or blocking lock in this callback.
+        auto* self = static_cast<SproutDisplay*>(lv_timer_get_user_data(timer));
+        self->Update(Application::GetInstance().GetDeviceState(), lv_tick_get());
+    }
+
+    void Update(DeviceState state, uint32_t ms) {
+        using sprout3d::Mode;
+        if (system_ || lv_obj_has_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN)) {
+            Restore();
+            return;
+        }
+        Mode mode;
+        switch (state) {
+            case kDeviceStateIdle:
+                mode = Mode::Idle;
+                break;
+            case kDeviceStateListening:
+                mode = waiting_.load() ? Mode::Thinking : Mode::Listening;
+                break;
+            case kDeviceStateSpeaking:
+                mode = Mode::Speaking;
+                break;
+            default:
+                Restore();
+                return;
+        }
+        if (!pixels_ && !Allocate()) {
+            lv_timer_pause(timer_);
+            return;
+        }
+        // Synthesized cadence follows the playback state, not speech phonemes.
+        constexpr uint8_t levels[] = {24, 182, 84, 231, 41, 113, 193, 10};
+        const auto level = mode == Mode::Speaking ? levels[(ms / 125) % 8] : 0;
+        sprout3d::render(pixels_, mode, ms, level);
+        if (!visible_) {
+            label_was_visible_ = !lv_obj_has_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+            image_was_visible_ = !lv_obj_has_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+            lv_image_set_src(avatar_, &image_);
+            lv_obj_remove_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
+            visible_ = true;
+        }
+        lv_obj_invalidate(avatar_);
+    }
+};
+
+}  // namespace passport

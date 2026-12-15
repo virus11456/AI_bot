@@ -1,0 +1,82 @@
+import shutil
+import sys
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import prepare
+
+
+class BoardTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.target = self.root / prepare.BOARD
+        shutil.copytree(prepare.ROOT / "board", self.target)
+        shutil.copyfile(prepare.ROOT / "LICENSE", self.root / "LICENSE")
+
+    def test_vendor_and_overlay(self):
+        prepare.verify()
+        original = (self.target / "ai_passport_board.cc").read_text()
+        prepare.overlay(self.root)
+        code = (self.target / "ai_passport_board.cc").read_text()
+        self.assertEqual(code.count("new passport::SproutDisplay("), 1)
+        self.assertEqual(code.count("DECLARE_BOARD("), 1)
+        self.assertIn('#include "sprout_display.h"', code)
+        restored = code.replace('#include "sprout_display.h"\n', '').replace(
+            'new passport::SproutDisplay(', 'new SpiLcdDisplay(')
+        self.assertEqual(restored, original)
+        for f in ("sprout3d.h", "sprout_display.h"):
+            self.assertEqual((self.target / f).read_bytes(), (prepare.ROOT / f).read_bytes())
+        for f in ("config.h", "config.json", "cw2017_battery_monitor.cc", "cw2017_battery_monitor.h"):
+            self.assertEqual((self.target / f).read_bytes(), (prepare.ROOT / "board" / f).read_bytes())
+
+    def test_export_isolated_fixture(self):
+        def run(*args):
+            return subprocess.check_output(
+                ["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.root), *args],
+                text=True).strip()
+        run("init", "-q")
+        run("add", "main", "LICENSE")
+        run("-c", "user.name=test", "-c", "user.email=local@example.invalid",
+            "commit", "--no-gpg-sign", "-qm", "offline fixture")
+        pin = run("rev-parse", "HEAD")
+        (self.root / "private").write_text("fixture")
+        (self.target / "config.h").write_text("local changes")
+        with patch.object(prepare, "PIN", pin):
+            out = self.root / "export"
+            prepare.stage(self.root, out)
+            self.assertFalse((out / "private").exists())
+            self.assertTrue((out / prepare.BOARD / "sprout_display.h").is_file())
+            self.assertEqual((self.target / "config.h").read_text(), "local changes")
+
+    def test_avatar_display(self):
+        # Only replace dependency includes. Compile the actual board adapter
+        # and actual renderer with narrow stand-ins for the LCD and timer.
+        (self.root / "display").mkdir()
+        for name in ("application.h", "display/lcd_display.h", "esp_heap_caps.h"):
+            (self.root / name).touch()
+        binary = self.root / "display_test"
+        subprocess.run(["c++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
+                        "-I", str(self.root), "-I", str(prepare.ROOT),
+                        str(prepare.ROOT / "tests/display_test.cpp"), "-o", str(binary)],
+                       check=True)
+        subprocess.run([str(binary)], check=True)
+
+    def test_bad_upstream(self):
+        (self.target / "config.h").write_text("incorrect pins")
+        with self.assertRaises(ValueError):
+            prepare.overlay(self.root)
+        self.assertFalse((self.target / "sprout_display.h").exists())
+
+    def test_existing_output(self):
+        with self.assertRaises(FileExistsError):
+            prepare.stage(self.root, self.target)
+
+
+if __name__ == "__main__":
+    unittest.main()

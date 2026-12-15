@@ -3,6 +3,7 @@ from contextlib import nullcontext, suppress
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -57,13 +58,22 @@ class GPTTimeoutError(RuntimeError):
     """The request exceeded the voice service deadline."""
 
 
-def ask(text, history=(), *, cancel=None):
+def validate_codex_model(model):
+    """Accept a single GPT model ID. Availability is checked by Codex itself."""
+    if not isinstance(model, str) or len(model) > 84 or not re.fullmatch(
+            r'gpt-[0-9][a-z0-9]*(?:[._-][a-z0-9]+)*', model):
+        raise ValueError('Invalid Codex GPT model ID')
+    return model
+
+
+def ask(text, history=(), *, cancel=None, model=MODEL):
     if cancel:
         cancel.check()
+    validate_codex_model(model)
     rule = prompt(text, history)
     with tempfile.TemporaryDirectory() as td:
         result=Path(td)/'answer'
-        args=['codex','exec','--model',MODEL,'--ignore-user-config','--ignore-rules','--sandbox','read-only','--ephemeral','--skip-git-repo-check','-c','web_search="disabled"','-c','model_reasoning_effort="low"']
+        args=['codex','exec','--model',model,'--ignore-user-config','--ignore-rules','--sandbox','read-only','--ephemeral','--skip-git-repo-check','-c','web_search="disabled"','-c','model_reasoning_effort="low"']
         for k in ['shell_tool','unified_exec','apps','plugins','computer_use','image_generation','multi_agent']:
             args+=['--disable',k]
         env = {k: os.environ[k] for k in CLI_ENV if k in os.environ}

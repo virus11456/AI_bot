@@ -1,0 +1,109 @@
+name: AI Passport 3D development build
+
+'on':
+  push:
+    branches: [feature/passport-3d-voice]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Test renderer, display integration and overlay
+        working-directory: firmware/passport3d
+        run: |
+          c++ -std=c++11 -Wall -Wextra -Werror tests/render_test.cpp -o "$RUNNER_TEMP/render-test"
+          "$RUNNER_TEMP/render-test"
+          python -B tests/test_overlay.py -v
+      - name: Test model selection, bilingual turns and playback with fixtures
+        working-directory: server
+        run: |
+          python -BS -m unittest -v test_codex_model test_xiaozhi test_gpt_backend test_speech_turns test_phrases test_synthesis
+
+  firmware:
+    needs: host
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: espressif/idf:v6.1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: project
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FoloToy/folo-ai-passport-xiaozhi
+          ref: e9e6d5bfc2b7312144dd8b302e2e93e014837ebf
+          persist-credentials: false
+          path: upstream
+      - name: Stage the pinned FoloToy source and check the target
+        run: |
+          source "$IDF_PATH/export.sh"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/upstream"
+          python -B project/firmware/passport3d/prepare.py upstream staged
+          cd staged
+          python scripts/build.py --list-boards --json > "$RUNNER_TEMP/boards.json"
+          python - "$RUNNER_TEMP/boards.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              boards = json.load(f)
+          if len(boards) != 1 or (boards[0]["board"], boards[0]["name"]) != ("folotoy/ai-passport", "ai-passport"):
+              raise SystemExit(f"Unexpected target list: {boards}")
+          PY
+      - name: Compare unmodified upstream tests before and after the overlay
+        run: |
+          source "$IDF_PATH/export.sh"
+          # This single-board fork retains tests for boards absent from the fork.
+          # Keep the complete run visible and compare every failure and skip.
+          for tree in upstream staged; do
+            (cd "$tree" && python -B - "$RUNNER_TEMP/$tree.json" <<'PY'
+          import json, sys, unittest
+          tests = unittest.defaultTestLoader.discover("scripts/tests")
+          result = unittest.TextTestRunner(verbosity=2).run(tests)
+          if not result.testsRun or result.unexpectedSuccesses:
+              raise SystemExit("Empty suite or unexpected success")
+          report = {"count": result.testsRun}
+          for kind in ("failures", "errors", "skipped", "expectedFailures"):
+              cases = getattr(result, kind)
+              report[kind] = sorted(test.id() for test, _ in cases)
+              if any(isinstance(test, unittest.loader._FailedTest) for test, _ in cases):
+                  raise SystemExit("Could not import an upstream test")
+          if not result.wasSuccessful():
+              print("::warning::Upstream suite has failures. See the complete results above.")
+          with open(sys.argv[1], "w") as f:
+              json.dump(report, f, indent=2)
+          PY
+            )
+          done
+          diff -u "$RUNNER_TEMP/upstream.json" "$RUNNER_TEMP/staged.json"
+      - name: Compile AI Passport for ESP32-C3 and checksum the development image
+        working-directory: staged
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py folotoy/ai-passport --name ai-passport
+          test -s build/merged-binary.bin
+          mkdir "$GITHUB_WORKSPACE/firmware-artifact"
+          cp build/merged-binary.bin "$GITHUB_WORKSPACE/firmware-artifact/"
+          cd "$GITHUB_WORKSPACE/firmware-artifact"
+          sha256sum merged-binary.bin > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          printf '%s\n' "Source: $GITHUB_SHA" "Untested on hardware. Do not flash this merged image to a configured device." > WARNING.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: passport3d-untested-${{ github.sha }}
+          path: firmware-artifact/
+          if-no-files-found: error
+          retention-days: 3
