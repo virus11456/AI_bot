@@ -1,4 +1,4 @@
-name: AI Passport 3D development build
+name: AI Passport 橘色小芽 8-bit 開發建置
 
 'on':
   push:
@@ -28,6 +28,20 @@ jobs:
         working-directory: server
         run: |
           python -BS -m unittest -v test_codex_model test_xiaozhi test_gpt_backend test_speech_turns test_phrases test_synthesis
+      - name: Check out the pinned Xiaozhi community server
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xinnan-tech/xiaozhi-esp32-server
+          ref: 90242ce4876eb2eceecff0345defd0060ca5a1f9
+          persist-credentials: false
+          path: xz
+          sparse-checkout: main/xiaozhi-server
+      - name: Verify simulated speech turns with the default model and Terra
+        run: |
+          python -IBS tools/verify-xiaozhi.py --speech xz/main/xiaozhi-server
+          python -IBS tools/verify-xiaozhi.py --speech --codex-model gpt-6.1-terra xz/main/xiaozhi-server
+      - name: Verify simulated WSS traffic and upstream interrupt handling
+        run: python -IBS tools/verify-passport-wss.py xz/main/xiaozhi-server
 
   firmware:
     needs: host
@@ -103,7 +117,7 @@ jobs:
           printf '%s\n' "Source: $GITHUB_SHA" "Untested on hardware. Do not flash this merged image to a configured device." > WARNING.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: passport3d-untested-${{ github.sha }}
+          name: AI-Passport-橘色小芽-8-bit-untested-${{ github.sha }}
           path: firmware-artifact/
           if-no-files-found: error
           retention-days: 3

@@ -148,10 +148,7 @@ private:
             lv_timer_pause(timer_);
             return;
         }
-        // Synthesized cadence follows the playback state, not speech phonemes.
-        constexpr uint8_t levels[] = {24, 182, 84, 231, 41, 113, 193, 10};
-        const auto level = mode == Mode::Speaking ? levels[(ms / 125) % 8] : 0;
-        sprout3d::render(pixels_, mode, ms, level);
+        sprout3d::render(pixels_, mode, ms);
         if (!visible_) {
             label_was_visible_ = !lv_obj_has_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
             image_was_visible_ = !lv_obj_has_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);

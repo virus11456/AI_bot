@@ -113,9 +113,9 @@ void tick(DeviceState state) {
     timer->callback(timer);
     in_tick = false;
 }
-void expect(sprout3d::Mode mode, uint8_t level = 0) {
+void expect(sprout3d::Mode mode) {
     uint16_t reference[96 * 96];
-    sprout3d::render(reference, mode, now, level);
+    sprout3d::render(reference, mode, now);
     assert(source && source->data_size == sizeof(reference));
     assert(!avatar.hidden && !std::memcmp(reference, source->data, sizeof(reference)));
 }
@@ -145,7 +145,7 @@ int main() {
         expect(Mode::Thinking);
         d.SetChatMessage("assistant", "reply");
         tick(kDeviceStateSpeaking);
-        expect(Mode::Speaking, 193);
+        expect(Mode::Speaking);
         assert(d.messages == 2 && allocations == 1);
         d.SetStatus("listening");
         tick(kDeviceStateListening);

@@ -1,16 +1,17 @@
 #include "../sprout3d.h"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <cstring>
 
 using namespace sprout3d;
 static const int N=96*96;
 static uint16_t frame[N+2], copyFrame[N], still[4][N];
 
-static void draw(Mode m, uint32_t ms, uint8_t level) {
+static void draw(Mode m, uint32_t ms) {
     frame[0]=0x55aa;
     frame[N+1]=0xaa55;
-    render(frame+1,m,ms,level);
+    render(frame+1,m,ms);
     assert(frame[0]==0x55aa && frame[N+1]==0xaa55);
 }
 
@@ -22,41 +23,41 @@ static int differences(const uint16_t *a, const uint16_t *b) {
 
 int main(int argc,char **argv) {
     const Mode modes[]={Mode::Idle,Mode::Listening,Mode::Thinking,Mode::Speaking};
+    const int expressions[]={0,21,11,22};
+    // Read the original, checked-in art independently of the renderer's
+    // scaling logic. Every source bit must map to a 3x3 target block.
     for(int i=0;i<4;++i) {
-        draw(modes[i],0,0);
-        memcpy(still[i],frame+1,sizeof copyFrame);
-        for(int j=0;j<i;++j) assert(differences(still[i],still[j])>35);
-        draw(modes[i],400,0);
-        assert(differences(still[i],frame+1)>500);
+        for(int f=0;f<16;++f) {
+            const uint32_t *bits=sprites[16*expressions[i]+f];
+            for(int y=0;y<96;++y) for(int x=0;x<96;++x)
+                copyFrame[y*96+x]=(bits[y/3] & (uint32_t(1)<<(x/3))) ? 0xfd05 : 0x0841;
+            // Compare both ends of the frame and its next cycle.
+            for(int dt: {0,124,2000}) {
+                std::memset(frame+1,0xff,sizeof copyFrame);
+                draw(modes[i],f*125+dt);
+                assert(differences(copyFrame,frame+1)==0);
+            }
+            // Idle and speaking deliberately share frame zero.
+            if(f==3) {
+                memcpy(still[i],frame+1,sizeof copyFrame);
+                for(int j=0;j<i;++j) assert(differences(still[i],still[j])>35);
+            }
+        }
         for(unsigned j=0;j<80;++j) {
             uint32_t ms = j==79?UINT32_MAX:j*97;
-            draw(modes[i],ms,uint8_t(j*17));
+            draw(modes[i],ms);
             memset(copyFrame,0xff,sizeof copyFrame);
-            render(copyFrame,modes[i],ms,uint8_t(j*17));
+            render(copyFrame,modes[i],ms);
             assert(differences(copyFrame,frame+1)==0);
         }
     }
-    draw(Mode::Speaking,0,255);
-    // A change of pitch moves the face even without a moving mouth.
-    // Require additional dark pixels in the mouth region, not just motion.
-    int openInk=0, closedInk=0;
-    for(int y=53;y<68;++y) {
-        for(int x=39;x<56;++x) {
-            closedInk += (still[3][96*y+x] >> 11) < 12;
-            openInk += (frame[1+96*y+x] >> 11) < 12;
-        }
-    }
-    assert(openInk>closedInk+12);
-    draw(Mode::Idle,0,255);
-    assert(differences(still[0],frame+1)==0);
-    std::puts("PASS: 4 states, motion, guard pixels, 320 deterministic frames, mouth response");
+    std::puts("PASS: 4 modes, 64 exact original frames, timing, guard pixels, 320 deterministic frames");
 
     if(argc==2) {
         FILE *file=std::fopen(argv[1],"wb");
         if(!file) return 1;
-        const uint8_t envelope[]={15,125,247,75,26,0,192,232,61,89,0,230,171,35,219,0};
         for(Mode m:modes) for(int i=0;i<16;++i) {
-            draw(m,i*200,envelope[i]);
+            draw(m,i*125);
             for(int k=1;k<=N;++k) {
                 unsigned c=frame[k];
                 std::fputc((c>>11)*255/31,file);

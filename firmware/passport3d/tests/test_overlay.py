@@ -32,6 +32,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(restored, original)
         for f in ("sprout3d.h", "sprout_display.h"):
             self.assertEqual((self.target / f).read_bytes(), (prepare.ROOT / f).read_bytes())
+        self.assertEqual((self.target / "sprites.h").read_bytes(), prepare.SPRITES.read_bytes())
         for f in ("config.h", "config.json", "cw2017_battery_monitor.cc", "cw2017_battery_monitor.h"):
             self.assertEqual((self.target / f).read_bytes(), (prepare.ROOT / "board" / f).read_bytes())
 
@@ -52,7 +53,30 @@ class BoardTest(unittest.TestCase):
             prepare.stage(self.root, out)
             self.assertFalse((out / "private").exists())
             self.assertTrue((out / prepare.BOARD / "sprout_display.h").is_file())
+            self.assertEqual((out / prepare.BOARD / "sprites.h").read_bytes(),
+                             prepare.SPRITES.read_bytes())
             self.assertEqual((self.target / "config.h").read_text(), "local changes")
+
+    def test_bad_art(self):
+        bad = self.root / "changed.h"
+        bad.write_bytes(prepare.SPRITES.read_bytes().replace(b"0x0u", b"0x1u", 1))
+        with patch.object(prepare, "SPRITES", bad):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                prepare.overlay(self.root)
+        self.assertFalse((self.target / "sprites.h").exists())
+
+    def test_art_symlinks(self):
+        link = self.root / "alias.h"
+        link.symlink_to(prepare.SPRITES)
+        with patch.object(prepare, "SPRITES", link):
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                prepare.overlay(self.root)
+        guard = self.root / "untouched"
+        (self.target / "sprites.h").symlink_to(guard)
+        with self.assertRaises(FileExistsError):
+            prepare.overlay(self.root)
+        self.assertFalse(guard.exists())
+        self.assertFalse((self.target / "sprout_display.h").exists())
 
     def test_avatar_display(self):
         # Only replace dependency includes. Compile the actual board adapter
@@ -60,9 +84,10 @@ class BoardTest(unittest.TestCase):
         (self.root / "display").mkdir()
         for name in ("application.h", "display/lcd_display.h", "esp_heap_caps.h"):
             (self.root / name).touch()
+        prepare.overlay(self.root)
         binary = self.root / "display_test"
         subprocess.run(["c++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
-                        "-I", str(self.root), "-I", str(prepare.ROOT),
+                        "-DESP_PLATFORM", "-I", str(self.root), "-I", str(self.target),
                         str(prepare.ROOT / "tests/display_test.cpp"), "-o", str(binary)],
                        check=True)
         subprocess.run([str(binary)], check=True)

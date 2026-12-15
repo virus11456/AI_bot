@@ -7,6 +7,8 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parent
+SPRITES = ROOT.parents[1] / "device" / "Sprout" / "sprites.h"
+SPRITES_SHA256 = "6b7d9e3f00ade5fd106085fc455fde71c531d568cbf5cf137847864936c5586f"
 PIN = "e9e6d5bfc2b7312144dd8b302e2e93e014837ebf"
 BOARD = Path("main/boards/folotoy/ai-passport")
 BLOBS = {
@@ -20,16 +22,26 @@ BLOBS = {
 }
 
 
+def original_sprites():
+    if SPRITES.is_symlink() or not SPRITES.is_file():
+        raise ValueError("Expected the original sprites.h regular file")
+    data = SPRITES.read_bytes()
+    if hashlib.sha256(data).hexdigest() != SPRITES_SHA256:
+        raise ValueError("Original sprites.h checksum mismatch")
+    return data
+
+
 def verify(root=ROOT):
     for name, digest in BLOBS.items():
         raw = (root / name).read_bytes()
         header = f"blob {len(raw)}\0".encode()
         if hashlib.sha1(header + raw).hexdigest() != digest:
             raise ValueError(f"Wrong upstream file: {name}")
+    return original_sprites()
 
 
 def overlay(out):
-    verify()
+    sprites = verify()
     target = out / BOARD
     for name in BLOBS:
         path = Path(name)
@@ -45,6 +57,9 @@ def overlay(out):
         if code.count(before) != 1:
             raise ValueError(f"Expected one board hook: {before}")
         code = code.replace(before, after)
+    # Never follow a pre-existing output file or symlink, even a dangling one.
+    with (target / "sprites.h").open("xb") as dest:
+        dest.write(sprites)
     for name in ("sprout3d.h", "sprout_display.h"):
         with (target / name).open("xb") as dest:
             dest.write((ROOT / name).read_bytes())

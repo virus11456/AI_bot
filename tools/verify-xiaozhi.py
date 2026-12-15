@@ -13,6 +13,7 @@ import shlex
 import socket
 import sys
 import tempfile
+import time
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -25,14 +26,25 @@ UPSTREAM = {
 }
 PROVIDER = Path(__file__).resolve().parents[1] / 'server/sprout_gpt'
 FAKE = """
-import os, sys, json
+import os, sys, json, time
 from pathlib import Path
 root = Path(os.environ['HOME'])
+# Log only the requested model. Check even the intentionally failed and
+# interrupted subprocesses, whose exit status alone cannot reveal bad argv.
+args = sys.argv[1:]
+valid = (args[:2] == ['exec', '--model'] and len(args) >= 3
+         and args.count('--model') == 1 and not any(a.startswith('--model=') for a in args))
+with (root / 'models').open('a') as f:
+    print(json.dumps(args[2] if valid else None), file=f)
 data = json.loads(sys.stdin.read().split('spoken question as JSON: ', 1)[1])
 with (root / 'calls').open('a') as f:
     print(json.dumps(data), file=f)
 if (root / 'fail').exists():
     sys.exit(1)
+if (root / 'delay').exists():
+    (root / 'started').touch()
+    time.sleep(8)
+    (root / 'unexpected-finish').touch()
 Path(sys.argv[sys.argv.index('-o') + 1]).write_text('happy|' + (root / 'answer').read_text())
 """
 
@@ -220,6 +232,12 @@ def check(root):
     print('PASS upstream loader, four bilingual turns, failure and recovery with a simulated CLI')
 
 
+def check_models(root, expected, count):
+    models = [json.loads(line) for line in (root / 'models').read_text().splitlines()]
+    assert models == [expected] * count, f'Expected {count} simulated CLI calls with --model {expected}'
+    print(f'PASS {count} simulated CLI calls with --model {expected}')
+
+
 # Pin the speech path separately so the text-only check stays lightweight.
 SPEECH = {
     'core/handle/abortHandle.py': '88e9c45afaa4ee0a782fb1cbe5e063f8f9c774b877b4b78ac7905769243c5e57',
@@ -276,6 +294,76 @@ def connection_loop():
         loop.call_soon_threadsafe(loop.stop)
         worker.join()
         loop.close()
+
+
+def check_cli_interrupt(root, conn):
+    """Abort a running fake CLI, then deliver a new turn on the same connection."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.handle.abortHandle import handleAbortMessage
+    from core.handle.receiveAudioHandle import startToChat
+    from core.handle import sendAudioHandle
+    from core.providers.llm.sprout_gpt import synthesis
+
+    conn.report_queue = None
+    conn.client_listen_mode = 'auto'
+    conn.clearSpeakStatus()  # The preceding local exit used a mocked close.
+    conn.websocket.send.reset_mock()
+    synthesis.fetch_audio.reset_mock()
+    session = conn.sprout_speech
+    history = list(session.history)
+    jobs = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        def submit(*args, **kwargs):
+            job = pool.submit(*args, **kwargs)
+            jobs.append(job)
+            return job
+
+        conn.executor = SimpleNamespace(submit=submit)
+        (root / 'delay').touch()
+        asyncio.run(startToChat(conn, '請稍等'))
+        old_id = conn.sentence_id
+        deadline = time.monotonic() + 4
+        while not (root / 'started').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert (root / 'started').exists() and len(jobs) == 1 and not jobs[0].done()
+        asyncio.run(handleAbortMessage(conn))
+        jobs[0].result(timeout=2)
+        assert not (root / 'unexpected-finish').exists()
+        assert conn.sentence_id != old_id and session.active is None
+        assert conn.tts.tts_audio_queue.empty() and conn.tts.tts_text_queue.empty()
+        assert json.loads(conn.websocket.send.call_args.args[0])['state'] == 'stop'
+        assert list(session.history) == history
+        synthesis.fetch_audio.assert_not_called()
+
+        (root / 'delay').unlink()
+        (root / 'answer').write_text('Next answer.')
+        conn.websocket.send.reset_mock()
+        asyncio.run(startToChat(conn, 'Next question?'))
+        assert len(jobs) == 2
+        jobs[1].result(timeout=4)
+        assert not conn.client_abort and conn.tts.get_tts_text(conn.sentence_id) == 'Next answer.'
+        calls = (root / 'calls').read_text().splitlines()
+        assert len(calls) == 9
+        assert json.loads(calls[-2]) == {'question': '請稍等', 'history': history}
+        assert json.loads(calls[-1]) == {'question': 'Next question?', 'history': history}
+
+    conn.tts.tts_text_priority_thread()
+    synthesis.fetch_audio.assert_called_once()
+    assert synthesis.fetch_audio.call_args.args[1]['request']['text'] == 'Next answer'
+    frames = []
+    while not conn.tts.tts_audio_queue.empty():
+        packet = conn.tts.tts_audio_queue.get_nowait()
+        assert packet[3] == conn.sentence_id
+        if packet[1]:
+            frames.append(packet[1])
+        asyncio.run(sendAudioHandle.sendAudioMessage(conn, *packet))
+    messages = [json.loads(c.args[0]) for c in conn.websocket.send.call_args_list]
+    assert frames == [b'frame']
+    assert [m['state'] for m in messages[1:]] == ['start', 'sentence_start', 'stop']
+    assert messages[2]['text'] == 'Next answer'
+    assert session.active is None
+    assert list(session.history) == (history + [['Next question?', 'Next answer.']])[-4:]
+    print('PASS simulated CLI interrupt, recovery, captions, audio and history')
 
 
 def check_api_speech(root, loop, slow_test, fetch_audio):
@@ -580,9 +668,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Path to main/xiaozhi-server at 90242ce')
     parser.add_argument('--speech', action='store_true', help='Exercise chat and TTS with simulated CLI and HTTP')
+    parser.add_argument('--codex-model', choices=('gpt-6.1-terra', 'gpt-6.2-sol'),
+                        help='Select the simulated CLI model explicitly. Omit to verify the Sol default.')
     parser.add_argument('--show-patch', action='store_true', help='Print the optional speech hooks as a git patch')
     parser.add_argument('--slow-tts', action='store_true', help='Exercise delayed loopback HTTP with aiohttp')
     args = parser.parse_args()
+    if args.show_patch and args.codex_model:
+        parser.error('--codex-model is for offline checks only, not --show-patch')
     slow_test = None
     if args.slow_tts:
         if not args.speech or args.show_patch:
@@ -601,18 +693,25 @@ def main():
         prepare(args.source, root, args.speech or args.show_patch, args.show_patch)
         if args.show_patch:
             return
+        env = {'HOME': tmp, 'PATH': tmp, 'TMPDIR': tmp}
+        if args.codex_model:
+            env['SPROUT_CODEX_MODEL'] = args.codex_model
         with chdir(root), patch.object(sys, 'path', [tmp, *sys.path]), \
                 patch.dict(sys.modules, modules), \
-                patch.dict(os.environ, {'HOME': tmp, 'PATH': tmp, 'TMPDIR': tmp}, clear=True):
+                patch.dict(os.environ, env, clear=True), \
+                patch('http.client.HTTPSConnection', side_effect=AssertionError('Unexpected HTTPS')) as https:
             if args.speech:
                 from core.providers.llm.sprout_gpt import synthesis
                 fetch_audio = synthesis.fetch_audio
                 with connection_loop() as loop, patch.object(synthesis, 'fetch_audio'):
-                    check_speech(root, loop)
+                    conn = check_speech(root, loop)
+                    check_cli_interrupt(root, conn)
                     check_api_speech(root, loop, slow_test, fetch_audio)
                 modules['requests'].post.assert_not_called()
             else:
                 check(root)
+            https.assert_not_called()
+            check_models(root, args.codex_model or 'gpt-6.2-sol', 9 if args.speech else 6)
 
 
 if __name__ == '__main__':
