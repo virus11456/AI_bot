@@ -105,7 +105,7 @@ SPROUT_THREADS=2 python server/test_voice.py tests/tw.aiff tests/en.aiff
 先依 README 設定 Python 3.12、`MODEL_DIR`、`FONT_PATH` 與 `FONT_INDEX`，使用非 root 帳號執行 `python tools/verify-local.py`。需要可用的回送網路與可執行測試程式的暫存目錄。任一階段失敗就會停止並回傳非零狀態。
 
 1. 比對 Python 套件版本、本機雜湊紀錄與兩個模型目錄的 SHA-256。
-2. 執行 31 項測試，涵蓋安裝、配對後的 TLS 通訊、錯誤回覆、限流、對話到期及音訊重用。
+2. 執行 37 項測試，涵蓋安裝、配對後的 TLS 通訊、錯誤回覆、限流、對話到期及音訊重用。
 3. 在臨時目錄執行 `server/test_voice.py` 的離線模式，驗證模擬 USB、中英文語音與字幕、重複回覆和錯誤處理。輸出只放在臨時目錄。需要保留試聽檔時可單獨執行首頁的語音測試。
 4. 執行 `server/verify_gateway.py`，啟動獨立的 `gateway.py` 程序。它使用臨時 HOME、配對資料及只含測試用 CLI 的 PATH。服務僅在 127.0.0.1 的隨機埠接受測試連線。程序結束後刪除臨時資料。
 
@@ -120,7 +120,7 @@ SPROUT_THREADS=2 python server/test_voice.py tests/tw.aiff tests/en.aiff
 | 海水為什麼是鹹的 | 10.82 秒 | 6.80 秒 | 2.88 秒 | 8.13 秒 |
 | Why is the sky blue? | 7.19 秒 | 6.55 秒 | 3.17 秒 | 6.60 秒 |
 
-兩種設定的對應字幕 PNG 雜湊相同。雙合成器的尖峰常駐記憶體為 1,509 MiB，原模式為 1,056 MiB。這次兩種語言的尾段都在首段的可播放時間內送達。其他句子仍可能停頓，尤其是兩段長度差距大或 CPU 受限時。模擬客戶端目前只量測接收與寫檔，尚未驗證即時播放。首段到達也還未達 3 至 5 秒的體驗目標。
+兩種設定的對應字幕 PNG 雜湊相同。雙合成器的尖峰常駐記憶體為 1,509 MiB，原模式為 1,056 MiB。這次兩種語言的尾段都在首段的可播放時間內送達。其他句子仍可能停頓，尤其是兩段長度差距大或 CPU 受限時。這輪只量測接收與寫檔，後續另測虛擬音訊輸出。首段到達也還未達 3 至 5 秒的體驗目標。
 
 ### 重跑比較
 
@@ -141,3 +141,47 @@ SPROUT_THREADS=4 SPROUT_PARALLEL_TTS=1 python server/test_voice.py tests/tw.aiff
 ### 中文數字與單位
 
 中文回答送入 Kokoro 前會展開常見單位。例如 `-2.5°C` 會改成「攝氏零下2.5度」，`30%` 改成「百分之30」。數字本身仍由 Kokoro 的讀法規則處理。英文回答、字幕及交給 GPT 的文字紀錄保留原寫法。測試涵蓋常用單位、負溫度、小數及中英混排，實際口音仍需人工試聽。
+
+## 自架語音播放與簡短回答
+
+`server/device_client.py` 和 `server/test_voice.py` 預設仍只輸出檔案。需要本機試聽時，在用戶端虛擬環境安裝選用套件，再使用 `--play`。若沒有喇叭，改用 `--play-null` 讓虛擬音訊裝置定時取樣。這些設定只影響本專案的 Python 測試，與小智控制台無關。
+
+```sh
+python -m pip install -r server/requirements-playback.txt
+SPROUT_BRIEF=1 python server/test_voice.py tests/tw.aiff tests/en.aiff --play
+```
+
+`SPROUT_BRIEF=1` 在語音服務端啟用簡短回答。離線模式改用 [固定短例句](../tests/replay.json)。使用 GPT 時會請求優先在約 16 個中文字或 9 個英文單字內回答，保留必要條件，使用者要求細節時可延長。未驗證真實 GPT 是否會遵循這個長度。預設維持原先的回答長度。
+
+同時使用 `--parts --play` 可在收到第一段時開始播放。完整回覆抵達後從已播放的位置繼續，寫入 WAV 的仍是整段原始音訊。若後段失敗，用戶端會停止輸出，已播放的第一段無法撤回。單段或重用音訊的回答直接播放一次。按 Ctrl+C 可以停止本機測試，已送出的請求仍可能在主機上執行。
+
+### 2026-12-15 虛擬播放器測量
+
+本機回送 TLS，四個推論執行緒、雙合成器及分段傳輸，每組固定答案各測一次。從送完提問開始計時。第一批 PCM 交給音訊回呼的時間包含語音辨識、固定答案重播、合成及傳輸，不含真實 GPT、手機網路或實體喇叭延遲。
+
+| 語言 | 回答 | 首批音訊交給播放器 | 收完回覆 | 等待尾段補入的靜音 |
+| --- | --- | ---: | ---: | ---: |
+| 中文 | 一般 | 6.45 秒 | 7.44 秒 | 0 秒 |
+| 中文 | 簡短 | 3.90 秒 | 3.93 秒 | 0 秒 |
+| 英文 | 一般 | 6.01 秒 | 6.05 秒 | 0 秒 |
+| 英文 | 簡短 | 4.86 秒 | 4.85 秒 | 0 秒 |
+
+`playback_start` 由音訊回呼計時，因此略晚於收到完整單段音訊也屬正常。`gap` 僅統計開始播放後、因尾段尚未抵達而補入的靜音，合成語音本身的停頓不計。另以延遲送入第二段的測試驗證計數器可偵測缺音。簡短版使用較短且內容不同的例句，資料不能直接用來推算一般對話或小智原音色的延遲。
+
+### 重建試聽頁
+
+先完成 README 的環境設定與選用播放套件安裝，在專案根目錄啟用虛擬環境。以下指令只使用公開合成測試素材。重建頁面前請確認輸入目錄沒有私人錄音或正式對話。
+
+```sh
+(
+set -e
+export SPROUT_THREADS=4 SPROUT_PARALLEL_TTS=1
+for mode in 0 1; do
+  mkdir -p "out/mode-$mode"
+  (cd "out/mode-$mode" && SPROUT_BRIEF="$mode" python ../../server/test_voice.py ../../tests/tw.aiff ../../tests/en.aiff --parts --play-null)
+done
+node tools/preview.cjs out/mode-0 out/mode-1
+)
+```
+
+原本的 `node tools/preview.cjs` 仍可用專案根目錄的一般版 WAV 產生雙語試聽。離線頁面中提問與回答間固定保留 0.6 秒，請勿用它估算連線延遲。

@@ -1,9 +1,11 @@
 """Local, ephemeral TLS integration test. The live switch uses a signed-in Codex CLI."""
+import argparse
 import tempfile,os,secrets,ssl,socket,threading,hmac,sys
 import numpy as np,soundfile as sf
 from pathlib import Path
 from gateway import take,Gateway,Voice,EMOTIONS
 from device_client import read_file, request
+from playback import add_playback_options, playback
 import voice
 from setup_keys import init
 from pair import payload,send
@@ -24,6 +26,13 @@ def test_usb(root,key):
         raise AssertionError('accepted invalid credentials')
     print('PASS simulated USB setup / Wi-Fi validation')
 def test():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tw')
+    parser.add_argument('en')
+    parser.add_argument('--live', action='store_true', help='Send two questions using a real Codex login')
+    parser.add_argument('--parts', action='store_true', help='Request early audio at a natural pause')
+    add_playback_options(parser)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
         root=Path(d)/'keys';init(root,'localhost')
         v=Voice(os.environ['MODEL_DIR'],os.environ['FONT_PATH'])
@@ -52,27 +61,30 @@ def test():
         def fail(q,h):raise RuntimeError('simulated GPT unavailable')
         voice.ask=fail
         with connect(key) as s:
-            assert take(s,1)==b'R';push(s,read_file(sys.argv[1]));assert take(s,1)==b'E'
+            assert take(s,1)==b'R';push(s,read_file(args.tw));assert take(s,1)==b'E'
         assert not v.history;print('PASS no fallback on GPT failure')
-        live='--live' in sys.argv
+        live=args.live
         if live:voice.ask=original
         else:
             from replay_gateway import replay
             voice.ask=replay
-            print('Offline replay of previously recorded GPT answers')
+            print('Offline short examples' if voice.brief_mode() else 'Offline replay of recorded answers')
         print('Inference threads', v.threads, 'parallel TTS', v.tail_tts is not None)
-        for lang,file in zip(['tw','en'],sys.argv[1:3]):
+        for lang,file in zip(['tw','en'],[args.tw,args.en]):
             pcm=read_file(file)
-            parts = '--parts' in sys.argv
+            parts = args.parts
             early = []
 
             def record_first(audio, seconds):
                 early.append((audio, seconds))
 
-            emotion,pages,result,elapsed=request(root,sock.getsockname(),pcm,
-                                                 on_first=record_first if parts else None)
+            with playback(args.playback) as player:
+                emotion,pages,result,elapsed=request(root,sock.getsockname(),pcm, player=player,
+                                                     on_first=record_first if parts else None)
             if parts and not live:
-                assert len(early) == 1, 'Expected a pause in the fixed replay answer'
+                # The short English answer fits in one part.
+                expected = 0 if voice.brief_mode() and lang == 'en' else 1
+                assert len(early) == expected, 'Unexpected segment count'
             if early:
                 audio, first = early[0]
                 assert result.startswith(audio) and len(result) > len(audio)

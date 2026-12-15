@@ -79,7 +79,7 @@ def main():
         exe.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-I', str(root / 'fixture.py')])
                        + ' "$@"\n')
         exe.chmod(0o700)
-        env = {k: os.environ[k] for k in ('MODEL_DIR', 'FONT_PATH', 'FONT_INDEX', 'SPROUT_THREADS', 'SPROUT_PARALLEL_TTS')
+        env = {k: os.environ[k] for k in ('MODEL_DIR', 'FONT_PATH', 'FONT_INDEX', 'SPROUT_THREADS', 'SPROUT_PARALLEL_TTS', 'SPROUT_BRIEF')
                if k in os.environ}
         env.update(PATH=tmp, HOME=tmp, TMPDIR=tmp, SPROUT_CONFIG=str(root / 'keys'),
                    BIND='127.0.0.1', PORT='0')

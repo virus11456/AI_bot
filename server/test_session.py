@@ -1,5 +1,6 @@
 """Session and audio reuse tests without a CLI, models or network."""
 import os
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -84,6 +85,17 @@ class SessionTest(unittest.TestCase):
         self.engine.speak.assert_called_once_with('先說第一句話，', 3)
         self.engine._synthesize.assert_called_once_with(self.engine.tail_tts, '再說第二句話。', 3)
         self.assertEqual(self.engine.history, [['Question', self.ask.return_value[1]]])
+
+    def test_brief_prompt_preserves_context_and_question(self):
+        prior = [['上個問題', '上個答案']]
+        for mode, prefix in [('0', 'Give one short sentence'), ('1', 'Aim for 16 Chinese')]:
+            os.environ['SPROUT_BRIEF'] = mode
+            instruction, data = voice.prompt('Why?', prior).split('spoken question as JSON: ', 1)
+            self.assertIn(prefix, instruction)
+            self.assertEqual(json.loads(data), {'question': 'Why?', 'history': prior})
+        os.environ['SPROUT_BRIEF'] = 'bad'
+        with self.assertRaises(ValueError):
+            voice.brief_mode()
 
     def test_thread_setting(self):
         for value in ('1', '2', '4'):

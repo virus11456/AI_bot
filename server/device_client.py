@@ -11,6 +11,8 @@ import numpy as np
 from PIL import Image
 import soundfile as sf
 
+from playback import add_playback_options, playback
+
 
 def read_file(path):
     with sf.SoundFile(path) as f:
@@ -61,7 +63,7 @@ def read_reply(sock, on_first=None):
     return emotion, pages, first + receive(sock, size, 42)
 
 
-def request(folder, address, pcm, *, on_first=None):
+def request(folder, address, pcm, *, on_first=None, player=None):
     hostname = (folder / "host").read_text().strip()
     key = bytes.fromhex((folder / "device.hex").read_text().strip())
     if not hostname or len(key) != 32:
@@ -85,11 +87,16 @@ def request(folder, address, pcm, *, on_first=None):
             sock.sendall(struct.pack("!H", len(chunk)) + chunk)
         sock.sendall(b"\0\0")
         start = time.monotonic()
+
         def received(audio):
+            if player is not None:
+                player.submit(audio, start, final=False)
             on_first(audio, time.monotonic() - start)
 
         reply = read_reply(sock, received if on_first is not None else None)
         elapsed = time.monotonic() - start
+        if player is not None:
+            player.submit(reply[2], start, final=True)
         return *reply, elapsed
 
 
@@ -101,6 +108,7 @@ def main():
     parser.add_argument("--connect", default="127.0.0.1", help="TCP address only, TLS always checks host")
     parser.add_argument("--port", type=int, default=9443)
     parser.add_argument("--parts", action="store_true", help="Request early audio at a natural pause")
+    add_playback_options(parser)
     args = parser.parse_args()
 
     def report_first(audio, elapsed):
@@ -112,8 +120,10 @@ def main():
         pcm = read_file(args.audio)
         args.output.mkdir(mode=0o700)
         try:
-            emotion, pages, audio, elapsed = request(
-                args.folder, (args.connect, args.port), pcm, on_first=report_first if args.parts else None)
+            with playback(args.playback) as player:
+                emotion, pages, audio, elapsed = request(
+                    args.folder, (args.connect, args.port), pcm,
+                    on_first=report_first if args.parts else None, player=player)
         except Exception:
             args.output.rmdir()
             raise

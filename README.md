@@ -4,9 +4,16 @@
 
 ## 接手進度
 
-**2026-12-15 · 0.1 測試版**　Mac 已跑通中英文語音問答，ESP32-C3 程式已編譯。**新版尚未部署到 VPS，也沒有刷入實機。** 從 [c342290](https://github.com/virus11456/AI_bot/commit/c342290aab6413f5cc31e147677b212dadd0f1e7) 接續完成 Linux 本機分段傳輸與雙合成器測試，兩項功能均預設關閉。後續請以最新的 `main` 為準。
+**2026-12-15 · 0.1 測試版**　Mac 已跑通中英文語音問答，ESP32-C3 程式已編譯。**新版尚未部署到 VPS，也沒有刷入實機。** 從 [617ae50](https://github.com/virus11456/AI_bot/commit/617ae50daeb85e00c8cbce4ee839d333e9dc4274) 接續完成短回答與虛擬音訊播放測試。後續請以最新的 `main` 為準。
 
-> **依使用者安排，VPS 測試暫緩。** 恢復時先做唯讀檢查。 尚待私人管道確認指定主機與既有低權限連線方式。保留現用小智韌體、橘色小芽、音色與原有服務。使用者要求先完成測試，暫不替換。未另行確認前，請勿刷機、切換正式服務、開放外網入口、改 SSH 或重啟主機。
+> **依使用者安排，VPS 測試暫緩。** 恢復時先做唯讀檢查。尚待私人管道確認指定主機與既有低權限連線方式。保留現用小智韌體、橘色小芽、音色與原有服務。使用者要求先完成測試，暫不替換。未另行確認前，請勿刷機、切換正式服務、開放外網入口、改 SSH 或重啟主機。
+
+### 優先確認能否保留小智語音，只換 GPT
+
+先在[小智控制台](https://xiaozhi.me/console/)查看這台裝置所屬智能體的「配置 → 模型與記憶」，記下目前模型、候選模型與限制，暫不儲存變更。[官方指南](https://docs.xiaozhi.me/zh/console/)將語言模型和音色分開設定，實際可選項目依帳號而定。尚未確認此帳號是否提供 GPT 或自訂模型端點。
+
+- 若有可用的 GPT，先核對費用與音色相容性。獲准後僅切換語言模型，保留「灣灣小何」、小芽主題及韌體。重開設定核對選擇，再用新對話測中英文與追問。若能取得供應商使用紀錄，逐輪核對。
+- 若只有內建模型，現有 [MCP](https://docs.xiaozhi.me/zh/mcp/) 橋接可讓小智叫用 GPT，無法單靠工具設定保證每題經過 GPT。自架服務需要另查目前韌體能否更改[連線配置](https://docs.xiaozhi.me/zh/reference/ota.html)，以及原音色是否能在該服務使用。
 
 ### 先分清楚三個部分
 
@@ -27,8 +34,9 @@
 - [x] **中文數值朗讀**　合成前將溫度、百分比、公斤、公里、公分和毫米改寫為中文讀法，保留原字幕。已測試轉換規則，發音自然度仍待試聽。
 - [x] **[本機完整驗收](docs/technical.md#完整離線驗收)**　用隔離的模擬 CLI 測試實際的 `gateway.py` 啟動流程。五輪測試涵蓋中英文連續請求、最近兩輪歷史、CLI 故障與恢復。測試期間只連本機，未使用真實 Codex 登入或外部 GPT。
 - [x] **裝置程式**　程式包含 23 組像素動畫、按鍵收音及播音、音量、待機調暗和兩組 2.4 GHz Wi-Fi 輪替重連邏輯。已通過編譯及映像校驗，15 個分區與原廠檔案一致。編譯器對 `recovery` 名稱有警告，詳見[編譯紀錄](docs/technical.md#測試與重建)。硬體行為仍待實測。
+- [x] **[自架語音播放](docs/technical.md#自架語音播放與簡短回答)**　完成 37 項測試。一般與簡短版均通過本機虛擬音訊輸出。使用固定短回答時，送完問題至首批音訊交給播放器，中文 3.90 秒、英文 4.86 秒。未計入 GPT 時間，未驗證實體喇叭。
 
-### 待辦與驗收順序
+### 自架方案待辦與驗收順序
 
 1. [ ] **核對 VPS 現況。** 透過私人管道確認指定的 Hostinger 主機。先記錄既有網站和服務的健康狀態、CPU、記憶體、磁碟餘量、備份與是否待重啟。以既有低權限帳號確認 `codex --version` 和 `codex login status`，核對 [voice.py](server/voice.py) 選用的模型與 CLI 參數。不要輸出登入檔或密鑰。
 2. [ ] **先在 VPS 本機跑測試。** 使用獨立目錄與 Python 虛擬環境，依下方步驟先離線、再用 `--live` 測兩種語言。先用 `SPROUT_THREADS=1` 和預設的 2 比較負載。記錄辨識文字、字幕、發音、延遲與尖峰資源用量，前後比對既有網站和服務。確認沒有影響後，再測 [systemd 範例](server/sprout-direct.service.example) 的權限與重啟行為。
@@ -43,7 +51,7 @@
 
 ## 試聽
 
-下載 [離線試聽頁](docs/preview.html) 後用瀏覽器打開，選擇中文或英文。頁面內含動畫和兩段合成語音，不需要登入或開啟麥克風。示範把等待縮短到約 0.6 秒。最初兩次 Mac 測試，從送完提問到收到完整回覆約需 10 秒及 18 秒。
+下載 [離線試聽頁](docs/preview.html) 後用瀏覽器打開，選擇中文或英文，再選一般或簡短回答，按 OK 播放。四段示範均使用自架 Kokoro 合成音色，沒有使用「灣灣小何」。頁面不需登入或開啟麥克風，等待縮短到約 0.6 秒。最初兩次 Mac 測試，從送完提問到收到完整回覆約需 10 秒及 18 秒。
 
 ## 語音流程
 
@@ -91,7 +99,7 @@ SPROUT_THREADS=4 SPROUT_PARALLEL_TTS=1 python server/test_voice.py tests/tw.aiff
 
 ### 測試獨立的客戶端與服務
 
-執行 `python -m unittest discover -s server -v` 可在沒有模型的情況下跑 31 項測試，包括安裝與檔案檢查、TLS、限流、對話到期和音色切換。模型與字型就緒後，執行 `python server/replay_gateway.py`，在另一個終端機用它印出的指令送出合成提問。詳見[操作步驟與測試紀錄](docs/technical.md#模擬裝置連線)。
+執行 `python -m unittest discover -s server -v` 可在沒有模型的情況下跑 37 項測試，包括安裝與檔案檢查、TLS、限流、對話到期和音色切換。模型與字型就緒後，執行 `python server/replay_gateway.py`，在另一個終端機用它印出的指令送出合成提問。詳見[操作步驟與測試紀錄](docs/technical.md#模擬裝置連線)。
 
 ## 專案目錄
 
@@ -100,7 +108,7 @@ SPROUT_THREADS=4 SPROUT_PARALLEL_TTS=1 python server/test_voice.py tests/tw.aiff
 | [device/Sprout](device/Sprout) | ESP32-C3 程式、分區配置和 23 組像素動畫 |
 | [server](server) | 語音處理、GPT、加密傳輸及配對工具 |
 | [tests](tests) | 中英文合成提問 |
-| [tools](tools) | 從根目錄執行 `node tools/generate-sprites.cjs` 重建動畫。跑完預設離線測試後，可用 `node tools/preview.cjs` 重建試聽頁，需安裝 FFmpeg 與 ffprobe |
+| [tools](tools) | 從根目錄執行 `node tools/generate-sprites.cjs` 重建動畫。[重建四段試聽頁](docs/technical.md#自架語音播放與簡短回答)需安裝 FFmpeg 與 ffprobe |
 | [docs](docs/technical.md) | 編譯方式、測試範圍、資料處理及配對注意事項 |
 | [licenses](licenses) | 第三方裝置函式庫的授權與聲明 |
 

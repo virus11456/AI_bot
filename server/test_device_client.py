@@ -23,7 +23,7 @@ class DeviceTest(unittest.TestCase):
         self.server = Gateway(self.engine, self.root / "server.pem", self.root / "server.key",
                               bytes.fromhex((self.root / "device.hex").read_text()))
 
-    def send(self, on_first=None):
+    def send(self, on_first=None, player=None):
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(5)
 
@@ -35,7 +35,7 @@ class DeviceTest(unittest.TestCase):
             worker = threading.Thread(target=serve_once)
             worker.start()
             try:
-                return request(self.root, listener.getsockname(), bytes(12000), on_first=on_first)
+                return request(self.root, listener.getsockname(), bytes(12000), on_first=on_first, player=player)
             finally:
                 worker.join(timeout=8)
                 self.assertFalse(worker.is_alive())
@@ -63,7 +63,12 @@ class DeviceTest(unittest.TestCase):
             self.assertGreaterEqual(elapsed, 0)
             received.set()
 
-        _, _, audio, _ = self.send(first)
+        player = Mock()
+        _, _, audio, _ = self.send(first, player)
+        updates = player.submit.call_args_list
+        self.assertEqual([(c.args[0], c.kwargs['final']) for c in updates],
+                         [(b'abcd', False), (b'abcdefgh', True)])
+        self.assertEqual(updates[0].args[1], updates[1].args[1])
         self.assertEqual(audio, b"abcdefgh")
 
     def test_mid_reply_failure_and_recovery(self):
@@ -73,8 +78,11 @@ class DeviceTest(unittest.TestCase):
 
         self.engine.respond.side_effect = fail
         callback = Mock()
+        player = Mock()
         with self.assertRaisesRegex(ValueError, "could not process"):
-            self.send(callback)
+            self.send(callback, player)
+        player.submit.assert_called_once()
+        self.assertFalse(player.submit.call_args.kwargs['final'])
         callback.assert_called_once()
         self.engine.respond.side_effect = None
         self.engine.respond.return_value = ("neutral", [b"\x01" * 2688], b"abcd")

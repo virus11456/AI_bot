@@ -1,0 +1,12 @@
+{
+  "tw": {
+    "question": "為什麼海水是鹹的？",
+    "standard": "河流把岩石溶出的鹽分帶進海裡，海水蒸發後，鹽分就留了下來。",
+    "brief": "海水蒸發後，鹽分留了下來。"
+  },
+  "en": {
+    "question": "Why is the sky blue?",
+    "standard": "The sky looks blue because air molecules scatter blue sunlight more strongly than red sunlight.",
+    "brief": "Air molecules scatter blue light more than red."
+  }
+}

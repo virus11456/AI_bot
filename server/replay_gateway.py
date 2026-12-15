@@ -1,4 +1,5 @@
 """Loopback-only gateway for separate-process device tests without GPT."""
+import json
 import os
 from pathlib import Path
 import shlex
@@ -10,11 +11,15 @@ from gateway import Gateway
 from setup_keys import init
 
 
+EXAMPLES = json.loads((Path(__file__).resolve().parents[1] / 'tests/replay.json').read_text(encoding='utf-8'))
+
+
 def replay(question, history):
+    style = 'brief' if voice.brief_mode() else 'standard'
     if '海水' in question:
-        return 'neutral', '河流把岩石溶出的鹽分帶進海裡，海水蒸發後，鹽分就留了下來。'
+        return 'neutral', EXAMPLES['tw'][style]
     if 'sky' in question.lower():
-        return 'neutral', 'The sky looks blue because air molecules scatter blue sunlight more strongly than red sunlight.'
+        return 'neutral', EXAMPLES['en'][style]
     raise ValueError('Unexpected transcript')
 
 
