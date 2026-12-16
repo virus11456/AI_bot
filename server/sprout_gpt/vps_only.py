@@ -2,7 +2,7 @@
 import os
 import uuid
 
-from . import brain
+from . import app_server, brain
 from .backend import XiaoZhiGPT
 from .speech import SpeechSession
 from .sprout_gpt import LLMProvider, _question
@@ -21,6 +21,7 @@ def configured(config):
         tts = config['TTS']['DoubaoTTS']
         return (os.getenv('SPROUT_XIAOZHI_BACKEND') == 'codex'
                 and os.getenv('SPROUT_CODEX_MODEL') == MODEL
+                and os.getenv('SPROUT_CODEX_STREAM', '0') in ('0', '1')
                 and not config.get('read_config_from_api')
                 and config.get('delete_audio') is True
                 and selected['LLM'] == 'SproutGPT'
@@ -69,6 +70,13 @@ class VPSOnlySpeech(SpeechSession):
             raise RuntimeError('VPS route unavailable')
         with provider._slot(token):
             self.conn.logger.info('VPS-only dispatch codex gpt-6.1-terra')
+            mode = os.getenv('SPROUT_CODEX_STREAM', '0')
+            if mode == '1':
+                yield from app_server.chunks(question, history, cancel=token, model=MODEL,
+                                             prefix=DISCUSSION)
+                return
+            if mode != '0':
+                raise RuntimeError('Invalid stream selection')
             _, answer = brain.ask(question, history, cancel=token, model=MODEL,
                                   prefix=DISCUSSION)
             yield answer
