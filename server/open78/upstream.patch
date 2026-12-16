@@ -1,0 +1,732 @@
+diff --git orig/asr-server/app.js new/asr-server/app.js
+index 4428f11..b7bb08a 100644
+--- orig/asr-server/app.js
++++ new/asr-server/app.js
+@@ -4,8 +4,9 @@ const { OpusEncoder } = require('@discordjs/opus');
+ const AsrWorkerManager = require('./manager');
+ 
+-const wss = new WebSocketServer({ port: config.asrFrontendPort });
++const wss = new WebSocketServer({ host: '127.0.0.1', verifyClient: ({origin}) => !origin, port: config.asrFrontendPort });
+ const manager = new AsrWorkerManager();
+ 
+ wss.on('connection', (ws) => {
++  ws.on('error', () => ws.close());
+   const worker = manager.getWorker();
+   if (!worker) {
+@@ -23,6 +24,6 @@ wss.on('connection', (ws) => {
+   const decoder = new OpusEncoder(config.decodeSampleRate, 1);
+   const session = worker.newSession();
+-  session.on('text', (text, embedding, url) => {
+-    ws.send(JSON.stringify({ type: 'text', text, embedding, url }));
++  session.on('text', (text) => {
++    ws.send(JSON.stringify({ type: 'text', text }));
+   });
+ 
+@@ -34,12 +35,13 @@ wss.on('connection', (ws) => {
+       } else {
+         const json = JSON.parse(message);
+-        if (json.type === 'listen') {
+-          session.sendJson(json);
++        if (json.type === 'listen' && (json.state === 'stop' ||
++            (json.state === 'start' && ['auto','manual'].includes(json.mode)))) {
++          session.sendJson({type:'listen', state: json.state, mode: json.mode});
+         } else {
+-          console.error('收到未知消息类型:', json.type);
++          ws.close();
+         }
+       }
+     } catch (err) {
+-      console.error('处理消息时出错:', err);
++      ws.close();
+     }
+   });
+diff --git orig/asr-server/config.js new/asr-server/config.js
+index 7fdc9ca..559fc15 100644
+--- orig/asr-server/config.js
++++ new/asr-server/config.js
+@@ -1,5 +1,5 @@
+ module.exports = {
+-  asrFrontendPort: process.env.NODE_ENV=='dev' ? 8182 : 8082,    // 用于处理前端识别连接请求
+-  asrBackendPort: process.env.NODE_ENV=='dev' ? 8181 : 8081,        // 用于与后端推理服务器通信
++  asrFrontendPort: 8082,    // 用于处理前端识别连接请求
++  asrBackendPort: 8081,        // 用于与后端推理服务器通信
+   asrBackendPingInterval: 30000, // 30s
+   decodeSampleRate: 16000,
+diff --git orig/asr-server/manager.js new/asr-server/manager.js
+index ee67d53..b677846 100644
+--- orig/asr-server/manager.js
++++ new/asr-server/manager.js
+@@ -13,5 +13,5 @@ class AsrWorkerManager extends Emitter {
+ 
+   initTaskServer() {
+-    this.taskServer = new WebSocketServer({ port: config.asrBackendPort });
++    this.taskServer = new WebSocketServer({ host: '127.0.0.1', verifyClient: ({origin}) => !origin, port: config.asrBackendPort });
+     this.taskServer.on('connection', this.onConnection.bind(this));
+     this.taskServer.on('error', this.onServerError.bind(this));
+@@ -26,5 +26,5 @@ class AsrWorkerManager extends Emitter {
+ 
+   onServerError(err) {
+-    console.error('ASR任务服务器错误:', err);
++    console.error('ASR server error');
+   }
+ 
+@@ -35,5 +35,4 @@ class AsrWorkerManager extends Emitter {
+   onConnection(ws, req) {
+     const workerId = `${req.socket.remoteAddress}:${req.socket.remotePort}`;
+-    console.log('ASR工作节点已连接:', workerId);
+ 
+     const worker = new AsrWorker(ws, workerId);
+@@ -44,5 +43,4 @@ class AsrWorkerManager extends Emitter {
+ 
+   onWorkerDisconnect(workerId) {
+-    console.log('ASR工作节点已断开连接:', workerId);
+     const worker = this.workers.get(workerId);
+     if (worker) {
+diff --git orig/asr-server/worker.js new/asr-server/worker.js
+index 6e07d57..c6aef5f 100644
+--- orig/asr-server/worker.js
++++ new/asr-server/worker.js
+@@ -57,10 +57,10 @@ class AsrWorker extends Emitter {
+     try {
+       const data = JSON.parse(message);
+-      const { type, content, session_id, embedding, url } = data;
++      const { type, content, session_id } = data;
+       if (type === 'chat' && this.sessions.has(session_id)) {
+-        this.sessions.get(session_id).emit('text', content, embedding, url);
++        this.sessions.get(session_id).emit('text', content);
+       }
+     } catch (error) {
+-      console.error('解析消息时出错:', error);
++      this.ws.close();
+     }
+   }
+@@ -71,6 +71,5 @@ class AsrWorker extends Emitter {
+ 
+   onError(error) {
+-    console.error(`工作节点 ${this.workerId} 发生错误:`, error);
+-    this.emit('error', error);
++    this.ws.close();
+   }
+ 
+diff --git orig/asr-worker/app.py new/asr-worker/app.py
+index 0c8f8f8..8499a7d 100644
+--- orig/asr-worker/app.py
++++ new/asr-worker/app.py
+@@ -12,8 +12,4 @@ import sys
+ # 配置日志
+ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', stream=sys.stdout)
+-# 加载环境变量
+-from dotenv import load_dotenv
+-load_dotenv()
+-
+ import os
+ import numpy as np
+@@ -21,13 +17,13 @@ import time
+ import json
+ import websocket
+-import uuid
+ from funasr import AutoModel
+ from funasr.utils.postprocess_utils import rich_transcription_postprocess
+-from modelscope.models.base import Model
+-from audio_storage import AudioStorage
+ 
+ 
+ # 常量定义
+-ASR_TASK_SERVER_URL = os.getenv("ASR_TASK_SERVER_URL")
++ASR_TASK_SERVER_URL = "ws://127.0.0.1:8081"
++DEVICE = os.getenv("OPEN78_DEVICE", "cpu")
++if DEVICE not in ("cpu", "cuda"):
++    raise ValueError("Unsupported device")
+ SAMPLE_RATE = 16000
+ 
+@@ -37,5 +33,4 @@ class ModelManager:
+         self.vad_model = None
+         self.sense_model = None
+-        self.sv_model = None
+ 
+     def load_models(self):
+@@ -47,23 +42,21 @@ class ModelManager:
+             disable_update=True,
+             disable_pbar=True,
+-            device="cuda",
++            device=DEVICE,
+         )
+ 
+         self.sense_model = AutoModel(
+             model="iic/SenseVoiceSmall",
+-            device="cuda",
++            device=DEVICE,
+             disable_update=True,
+             disable_pbar=True,
+         )
+ 
+-        self.sv_model = Model.from_pretrained("iic/speech_eres2netv2w24s4ep4_sv_zh-cn_16k-common", device="cuda")
+ 
+ 
+ class AsrWorker:
+-    def __init__(self, wsapp, session_id, model_manager, audio_storage):
++    def __init__(self, wsapp, session_id, model_manager):
+         self.wsapp = wsapp
+         self.session_id = session_id
+         self.model_manager = model_manager
+-        self.audio_storage = audio_storage
+         self.chunk_size_ms = 240  # VAD duration
+         self.chunk_size = int(SAMPLE_RATE / 1000 * self.chunk_size_ms)
+@@ -110,11 +103,10 @@ class AsrWorker:
+ 
+     def on_audio_frame(self, frame):
++        if not self.listening:
++            return
+         frame_fp32 = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768
+         self.audio_buffer = np.concatenate([self.audio_buffer, frame_fp32])
+         current_duration = self.audio_buffer.shape[0] / 16
+ 
+-        if not self.listening:
+-            return
+-
+         if self.mode == 'manual':
+             if current_duration >= self.max_audio_duration:
+@@ -140,23 +132,17 @@ class AsrWorker:
+ 
+         if not self.fast_reply_checked and silence_duration >= self.fast_reply_silence_duration:
+-            start_time = time.time()
+             self.fast_reply_checked = True
+             self.content = self.generate_text()
+             if self.is_question():
+-                logging.info(f'Fast reply detected: {self.content} (time: {time.time() - start_time:.3f}s)')
+                 self.reply()
+             return
+         
+         if silence_duration >= self.reply_silence_duration:
+-            start_time = time.time()
+             self.content = self.generate_text()
+-            logging.info(f'Silence detected: {self.content} (time: {time.time() - start_time:.3f}s)')
+             self.reply()
+             return
+ 
+         if current_duration >= self.max_audio_duration:
+-            start_time = time.time()
+             self.content = self.generate_text()
+-            logging.info(f'Max audio duration reached: {self.content} (time: {time.time() - start_time:.3f}s)')
+             self.reply()
+             return
+@@ -176,33 +162,15 @@ class AsrWorker:
+ 
+     def generate_text(self):
+-        result = self.model_manager.sense_model.generate(input=self.audio_buffer, cache={}, language='zh', use_itn=True)
++        result = self.model_manager.sense_model.generate(input=self.audio_buffer, cache={}, language='auto', use_itn=True)
+         return rich_transcription_postprocess(result[0]['text'])
+ 
+-    def generate_embedding(self):
+-        # if no audio input, return []
+-        if self.audio_buffer.shape[0] == 0:
+-            return []
+-        # last 10 seconds
+-        result = self.model_manager.sv_model(self.audio_buffer[-SAMPLE_RATE*10:])
+-        return result.tolist()
+-
+     def reply(self):
+         if self.content == '。':
+-            logging.info(f'Ignore empty content {self.content}')
+             self.reset()
+             self.start(self.mode)
+             return
+         
+-        oss_prefix = os.getenv('OSS_BUCKET_URL', '')
+-        oss_key = f'asr/{uuid.uuid4()}.ogg'
+-        message = {
+-            'type': 'chat',
+-            'session_id': self.session_id,
+-            'content': self.content,
+-            'embedding': self.generate_embedding(),
+-            'url': os.path.join(oss_prefix, oss_key)
+-        }
+-        self.wsapp.send(json.dumps(message).encode())
+-        self.audio_storage.async_put(oss_key, self.content, self.audio_buffer)
++        message = {'type':'chat', 'session_id':self.session_id, 'content':self.content}
++        self.wsapp.send(json.dumps(message))
+         self.reset()
+     
+@@ -226,5 +194,4 @@ class AsrTaskClient:
+     def __init__(self):
+         self.model_manager = ModelManager()
+-        self.audio_storage = AudioStorage(SAMPLE_RATE)
+         self.workers = {}
+         self.wsapp = None
+@@ -232,9 +199,8 @@ class AsrTaskClient:
+     def initialize(self):
+         self.model_manager.load_models()
+-        self.audio_storage.start()
+ 
+     def get_worker(self, session_id):
+         if session_id not in self.workers:
+-            self.workers[session_id] = AsrWorker(self.wsapp, session_id, self.model_manager, self.audio_storage)
++            self.workers[session_id] = AsrWorker(self.wsapp, session_id, self.model_manager)
+         return self.workers[session_id]
+ 
+@@ -250,5 +216,5 @@ class AsrTaskClient:
+             worker.on_audio_frame(pcm)
+         else:
+-            logging.warning(f'Unknown session_id: {session_id}')
++            return
+ 
+     def parse_text_message(self, message):
+@@ -265,11 +231,9 @@ class AsrTaskClient:
+             elif state == 'stop':
+                 worker.stop()
+-            logging.info(f'Worker {session_id} started {state}')
+         elif data['type'] == 'finish':
+             if session_id in self.workers:
+                 del self.workers[session_id]
+-                logging.info(f'Worker {session_id} finished')
+         else:
+-            logging.warning(f'Unknown message type: {data["type"]}')
++            return
+ 
+     def on_message(self, wsapp, message):
+@@ -279,6 +243,6 @@ class AsrTaskClient:
+             else:
+                 self.parse_text_message(message)
+-        except Exception as e:
+-            logging.error(f"An error occurred: {e}", exc_info=True)
++        except Exception:
++            wsapp.close()
+ 
+     def on_open(self, wsapp):
+@@ -295,9 +259,9 @@ class AsrTaskClient:
+         while True:
+             try:
+-                ret = self.wsapp.run_forever()
++                ret = self.wsapp.run_forever(suppress_origin=True, http_no_proxy=['127.0.0.1'])
+                 if ret is None:
+                     break
+-            except Exception as e:
+-                logging.error(f"An error occurred: {e}", exc_info=True)
++            except Exception:
++                logging.error('ASR connection failed')
+             # Remove all workers
+             self.workers = {}
+diff --git orig/asr-worker/requirements.txt new/asr-worker/requirements.txt
+index d089669..9223ddf 100644
+--- orig/asr-worker/requirements.txt
++++ new/asr-worker/requirements.txt
+@@ -2,6 +2,6 @@ numpy
+ funasr
+ modelscope
+-oss2
+-python-dotenv
++torch
++torchaudio
+ soundfile
+ websocket_client
+diff --git orig/tts-server/app.js new/tts-server/app.js
+index bf4b91b..ae93bd3 100644
+--- orig/tts-server/app.js
++++ new/tts-server/app.js
+@@ -4,10 +4,10 @@ const { OpusEncoder } = require('@discordjs/opus');
+ const { ttsList } = require('./tts-list');
+ const { BytedanceTtsClient } = require('./bytedance_tts');
+-const { DashscopeTtsClient } = require('./dashscope_tts');
+-
+-const ttsClients = {
+-  volcengine: BytedanceTtsClient,
+-  dashscope: DashscopeTtsClient,
+-};
++const VOICE = 'zh_female_wanwanxiaohe_moon_bigtts';
++if (process.env.OPEN78_ENABLE_TTS !== '1' ||
++    !process.env.BYTEDANCE_TTS_APP_ID?.trim() || !process.env.BYTEDANCE_TTS_APP_KEY?.trim() ||
++    !ttsList.some(item => item.voice_source === 'volcengine' && item.voice_id === VOICE)) {
++  throw new Error('Open78 TTS disabled or unavailable');
++}
+ 
+ const DEFAULT_SAMPLE_RATE = 24000;
+@@ -85,5 +85,13 @@ class RateControlSender {
+         this.encodeAudio();
+       } else {
+-        this.ws.send(JSON.stringify(this.queue.shift()));
++        const event = this.queue.shift();
++        if (event.state === 'stop') {
++          const rest = this.audioBuffer.length - this.audioPosition;
++          if (rest) {
++            this.audioBuffer = Buffer.concat([this.audioBuffer, Buffer.alloc(this.encodeFrameSize * 2 - rest)]);
++            this.encodeAudio();
++          }
++        }
++        this.ws.send(JSON.stringify(event));
+       }
+     }
+@@ -120,146 +128,83 @@ class RateControlSender {
+ }
+ 
++// A connection owns one answer. Buffer only until the provider confirms start.
+ class TtsSessionHandler {
+   constructor(sender) {
+     this.sender = sender;
+-    this.queueEvents = [];
+-    this.voice = null;
+-  }
+-
+-  reset(force=false) {
+-    this.sender.reset();
+-    if (this.session) {
+-      if (!this.finished) {
+-        if (this.session.cancel) {
+-          this.session.cancel();
+-        } else {
+-          this.session.finish(force);
+-        }
+-      }
+-      this.session = null;
+-    }
+-    this.ttsErrorCount = 0;
+-    this.finished = false;
+-    this.replyText = '';
+-  }
+-
+-  async setupTtsSession() {
+-    const session = this.client.newSession(this.voice, this.sender.sampleRate);
+-    session.on('sentence_start', (text) => {
+-      console.log('[TTS]', text);
+-      this.sender.sendSentenceStart(text);
+-    });
+-    session.on('sentence_end', (text) => {
+-      this.sender.sendSentenceEnd(text);
+-    });
+-    session.on('audio', (pcm) => {
+-      this.sender.sendAudio(pcm);
+-    });
+-    session.on('finished', () => {
+-      this.sender.sendStop();
+-      console.log('[TTS] finished voice_id', this.voice, 'sample_rate', this.sender.sampleRate);
+-      this.session = null;
+-    });
+-
+-    if (this.replyText.length > 0) {
+-      console.log('[TTS] setup with text:', this.replyText);
+-      session.write(this.replyText);
+-      if (this.finished) {
+-        session.finish();
+-        return;
+-      }
+-    }
+-    this.session = session;
++    this.pending = '';
++    this.length = 0;
++    this.handleClose = this.handleClose.bind(this);
+   }
+ 
+   handleMessage(message) {
++    if (this.closed) return;
+     const data = JSON.parse(message);
+-    if (data.type === 'start') {
+-      this.reset();
+-      this.sender.sendStart();
+-      if (this.client && this.client.connectionReady) {
+-        this.setupTtsSession();
+-      } else {
+-        this.queueEvents.push({
+-          resolve: () => this.setupTtsSession(),
++    if (data.type === 'config' && !this.configured && data.voice === VOICE &&
++        data.sampleRate === DEFAULT_SAMPLE_RATE && data.frameDuration === DEFAULT_FRAME_DURATION) {
++      this.configured = true;
++      this.sender.setFrameDuration(DEFAULT_FRAME_DURATION);
++      return;
++    }
++    if (data.type === 'start' && this.configured && !this.client) {
++      this.sender.reset();
++      this.sender.sendStart(DEFAULT_SAMPLE_RATE);
++      this.client = new BytedanceTtsClient();
++      this.client.on('error', this.handleClose);
++      this.client.on('close', this.handleClose);
++      this.client.once('ready', () => {
++        if (this.closed) return;
++        const session = this.client.newSession(VOICE, DEFAULT_SAMPLE_RATE);
++        session.on('error', this.handleClose);
++        session.on('cancelled', this.handleClose);
++        session.once('started', () => {
++          if (this.closed) return;
++          this.session = session;
++          if (this.pending) session.write(this.pending);
++          this.pending = '';
++          if (this.finished) session.finish();
+         });
+-      }
+-    } else if (data.type === 'text') {
+-      this.replyText += data.text;
+-      if (this.session) {
+-        this.session.write(data.text);
+-      }
+-    } else if (data.type === 'finish') {
++        session.on('sentence_start', text => {
++          if (!this.closed) this.sender.sendSentenceStart(text);
++        });
++        session.on('sentence_end', text => {
++          if (!this.closed) this.sender.sendSentenceEnd(text);
++        });
++        session.on('audio', pcm => {
++          if (!this.closed) this.sender.sendAudio(pcm);
++        });
++        session.once('finished', () => {
++          if (this.closed) return;
++          if (!this.finished) return this.handleClose();
++          this.sender.sendStop();
++        });
++      });
++      return;
++    }
++    if (data.type === 'text' && this.client && !this.finished &&
++        typeof data.text === 'string' && data.text && (this.length += data.text.length) <= 4096) {
++      if (this.session) this.session.write(data.text);
++      else this.pending += data.text;
++      return;
++    }
++    if (data.type === 'finish' && this.client && !this.finished && this.length) {
+       this.finished = true;
+-      if (this.session) {
+-        this.session.finish();
+-      }
+-    } else if (data.type === 'config') {
+-      const ttsItem = ttsList.find(item => item.voice_id === data.voice);
+-      if (!ttsItem) {
+-        console.error(`无效的语音: ${data.voice}`);
+-        this.sender.close();
+-        return;
+-      }
+-
+-      this.ttsItem = ttsItem;
+-      this.voice = data.voice;
+-      this.sender.setSampleRate(data.sampleRate || DEFAULT_SAMPLE_RATE);
+-      this.sender.setFrameDuration(data.frameDuration || DEFAULT_FRAME_DURATION);
+-      this.startClient();
+-    } else if (data.type === 'abort') {
+-      if (this.session) {
+-        this.reset(true);
+-        if (this.client) {
+-          this.client.close();
+-        }
+-        console.log('[TTS] aborted, starting new client');
+-        this.startClient();
+-      } else {
+-        this.reset(true);
+-      }
++      if (this.session) this.session.finish();
++      return;
+     }
+-  }
+-
+-  startClient() {
+-    this.client = new ttsClients[this.ttsItem.voice_source]();
+-    this.client.on('ready', () => {
+-      while (this.queueEvents.length > 0) {
+-        const event = this.queueEvents.shift();
+-        event.resolve();
+-      }
+-    });
+-    this.client.on('error', (error) => {
+-      console.error('[TTS] client error', error);
+-    });
+-    this.client.on('close', () => {
+-      console.log('[TTS] client closed');
+-    });
+-    this.client.on('error', () => {
+-      this.ttsErrorCount++;
+-      if (this.ttsErrorCount > 3) {
+-        this.sender.close();
+-        return;
+-      }
+-      // 如果 TTS session 出错，重新创建 TTS 会话，并重新发送文本
+-      if (this.client && this.client.connectionReady && this.session) {
+-        console.log('[TTS] client error, retrying');
+-        this.queueEvents.push({
+-          resolve: () => this.setupTtsSession(),
+-        });
+-        this.startClient();
+-      }
+-    });
++    // abort, provider errors and unexpected messages never retry.
++    this.handleClose();
+   }
+ 
+   handleClose() {
+-    this.reset();
+-    if (this.client) {
+-      this.client.close();
+-    }
++    if (this.closed) return;
++    this.closed = true;
++    clearTimeout(this.sender.rateControlTimeout);
++    this.sender.queue = [];
++    this.sender.close();
++    if (this.client) this.client.close();
+   }
+ }
+ 
+-const wss = new WebSocket.Server({ port: config.ttsFrontendPort });
++const wss = new WebSocket.Server({ host: '127.0.0.1', verifyClient: ({origin}) => !origin, port: config.ttsFrontendPort });
+ 
+ wss.on('connection', (ws) => {
+@@ -267,6 +212,9 @@ wss.on('connection', (ws) => {
+   const handler = new TtsSessionHandler(sender);
+ 
+-  ws.on('message', (message) => handler.handleMessage(message));
+-  ws.on('close', () => handler.handleClose());
++  ws.on('message', message => {
++    try { handler.handleMessage(message); } catch { handler.handleClose(); }
++  });
++  ws.on('error', handler.handleClose);
++  ws.on('close', handler.handleClose);
+ });
+ 
+diff --git orig/tts-server/bytedance_tts.js new/tts-server/bytedance_tts.js
+index 7a9d6db..44f235a 100644
+--- orig/tts-server/bytedance_tts.js
++++ new/tts-server/bytedance_tts.js
+@@ -4,5 +4,4 @@
+ // (https://www.volcengine.com/docs/6561/1329505)
+ 
+-require('dotenv').config();
+ const { WebSocket } = require('ws');
+ const { v4: uuidv4 } = require('uuid');
+@@ -59,5 +58,4 @@ class BytedanceTtsClient extends EventEmitter {
+     this.reqId = uuidv4();
+     this.initWebSocket();
+-    console.log('reqId', this.reqId);
+   }
+ 
+@@ -68,20 +66,13 @@ class BytedanceTtsClient extends EventEmitter {
+ 
+     this.socket.on('open', this.onOpen.bind(this));
+-    this.socket.on('message', this.onMessage.bind(this));
++    this.socket.on('message', data => {
++      try { this.onMessage(data); } catch { this.emit('error', new Error('Invalid provider message')); }
++    });
+     this.socket.on('error', this.onError.bind(this));
+     this.socket.on('close', this.onClose.bind(this));
+-    this.socket.on('upgrade', this.onUpgrade.bind(this));
+   }
+ 
+   close() {
+-    if (this.connectionReady) {
+-      this.finishConnection();
+-    } else {
+-      this.socket.close();
+-    }
+-  }
+-
+-  onUpgrade(req) {
+-    console.log('TTS LogId', req.headers['x-tt-logid']);
++    this.socket.terminate();
+   }
+ 
+@@ -111,5 +102,5 @@ class BytedanceTtsClient extends EventEmitter {
+       handler.call(this, data);
+     } else {
+-      console.error('Unknown message type:', messageType, data.toString());
++      this.emit('error', new Error('Unknown provider message'));
+     }
+   }
+@@ -133,8 +124,5 @@ class BytedanceTtsClient extends EventEmitter {
+ 
+   parseErrorResponse(data) {
+-    const errorCode = data.readUInt32BE(4);
+-    const errorMessageLength = data.readUInt32BE(8);
+-    const errorMessage = data.toString('utf8', 12, 12 + errorMessageLength);
+-    console.error(`Error code: ${errorCode}, message: ${errorMessage}`);
++    this.emit('error', new Error('TTS provider error'));
+   }
+ 
+@@ -199,5 +187,5 @@ class BytedanceTtsClient extends EventEmitter {
+     const session = this.sessions.get(sessionId);
+     if (!session) {
+-      console.error('Session not found:', sessionId);
++      this.emit('error', new Error('Unknown provider session'));
+       return;
+     }
+@@ -222,5 +210,5 @@ class BytedanceTtsClient extends EventEmitter {
+       handler();
+     } else {
+-      console.error('Unknown event code:', eventCode);
++      this.emit('error', new Error('Unknown provider event'));
+     }
+   }
+@@ -246,69 +234,5 @@ class BytedanceTtsClient extends EventEmitter {
+   }
+ 
+-  static test() {
+-    const client = new BytedanceTtsClient();
+-    client.on('ready', () => {
+-      console.log('TTS服务器就绪。');
+-
+-      const session = client.newSession();
+-      session.on('started', async () => {
+-        console.log(new Date(), 'TTS会话已开始。');
+-
+-        session.write('你好！');
+-        console.log(new Date(), '已发送“你好”');
+-        await new Promise(resolve => setTimeout(resolve, 500));
+-        session.write('世界。');
+-        console.log(new Date(), '已发送“世界”');
+-        await new Promise(resolve => setTimeout(resolve, 500));
+-        session.finish();
+-        console.log(new Date(), '已发送 finish');
+-      });
+-
+-      let t = Buffer.alloc(0);
+-      session.on('audio', (audio) => {
+-        console.log('收到', audio.length, '字节');
+-        t = Buffer.concat([t, audio]);
+-      });
+-
+-      session.on('finished', () => {
+-        console.log(new Date(), 'TTS会话已结束。');
+-        client.finishConnection();
+-
+-        const fs = require('fs');
+-        fs.writeFileSync('tts.pcm', t);
+-        console.log('音频数据已写入 tts.pcm，大小:', t.length);
+-        console.log('要播放音频，请运行: ffplay -f s16le -ar 24000 -ac 1 tts.pcm');
+-      });
+-
+-      session.on('sentence_start', (text) => {
+-        console.log('句子开始', text);
+-      });
+-
+-      session.on('sentence_end', (text) => {
+-        console.log('句子结束', text);
+-      });
+-
+-      session.on('error', (err) => {
+-        console.error('TTS会话错误:', err);
+-      });
+-
+-      session.on('cancelled', () => {
+-        console.log('TTS会话已取消。');
+-      });
+-
+-      session.on('finished', () => {
+-        console.log('TTS会话已结束。');
+-        client.finishConnection();
+-      });
+-    });
+-
+-    client.on('error', (err) => console.error(new Date(), 'TTS客户端错误:', err));
+-    client.on('close', () => console.log('TTS客户端已关闭'));
+-  }
+ }
+ 
+ module.exports = { BytedanceTtsClient };
+-
+-if (require.main === module) {
+-  BytedanceTtsClient.test();
+-}
+\ No newline at end of file
+diff --git orig/tts-server/config.js new/tts-server/config.js
+index dbfca9a..3dd8d84 100644
+--- orig/tts-server/config.js
++++ new/tts-server/config.js
+@@ -1,4 +1,4 @@
+ module.exports = {
+   // ttsFrontendPort: 8083,
+-  ttsFrontendPort: process.env.NODE_ENV=='dev' ? 8183 : 8083,
++  ttsFrontendPort: 8083,
+ };
