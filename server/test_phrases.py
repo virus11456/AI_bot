@@ -48,6 +48,43 @@ class PhraseTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             next(result)
 
+    def test_factorial_and_exclamation(self):
+        self.check_splits('5!', ['5!'])
+        self.check_splits('先算 5!。5! = 120。好了!', ['先算 5!', '5! = 120', '好了'])
+
+    def test_url_query_and_following_sentence(self):
+        for url in ('https://example.org/p?a=1&b=2', 'http://example.org/a,b;c?x=1'):
+            self.check_splits('見 ' + url + '。下一句。', ['見 ' + url, '下一句'])
+            self.check_splits(url + '. Done.', [url, 'Done'])
+
+    def test_inch_mark_and_quoted_number(self):
+        self.check_splits('螢幕 6"。寬 2.5"。', ['螢幕 6"', '寬 2.5"'])
+        self.check_splits('Say "6". Done.', ['Say "6"', 'Done'])
+
+    def test_sentence_after_abbreviation(self):
+        self.check_splits('U.S. Now what?', ['U.S', 'Now what'])
+        self.check_splits('A. Next step.', ['A', 'Next step'])
+        self.check_splits('Dr. Smith met J. Smith.', ['Dr. Smith met J. Smith'])
+
+        self.check_splits('A. Nowak left. Done.', ['A. Nowak left', 'Done'])
+
+    def test_early_inch(self):
+        def stream():
+            yield '長 6'
+            yield '"。'
+            raise RuntimeError('not ready')
+
+        self.assertEqual(next(phrases(stream())), '長 6"。')
+
+    def test_unfinished_url(self):
+        def truncated():
+            yield 'https://example.org/p?'
+            yield 'a=1&b='
+            raise RuntimeError('truncated')
+
+        with self.assertRaisesRegex(RuntimeError, 'truncated'):
+            next(phrases(truncated()))
+
 
 if __name__ == '__main__':
     unittest.main()
