@@ -64,6 +64,9 @@ def fixture():
             return  # EOF after an audible phrase, without a successful completion.
         emit('item/agentMessage/delta', itemId='msg', delta='第二句。')
         first += '第二句。'
+        if mode.startswith('tts-'):
+            emit('item/agentMessage/delta', itemId='msg', delta='第三句。')
+            first += '第三句。'
     emit('item/completed', item=dict(item, text=first))
     emit('turn/completed', turn=dict(id=mode, status='completed'))
 
@@ -133,14 +136,80 @@ def verify(root, conn):
         conn.chat.assert_not_called()
         conn.intent.detect_intent.assert_not_called()
 
+    def tts_failure(mode):
+        notice = '語音播放中斷，請再試一次。'
+        first = mode == 'tts-first'
+        before = list(session.history)
+        for mock in sent, fetch, out.sendAudio:
+            mock.reset_mock()
+        data = dict(question='請說三句', history=before)
+        (root / 'scenario').write_text(json.dumps(dict(mode=mode, input=data)))
+        release.unlink(missing_ok=True)
+        asyncio.run(startToChat(conn, data['question']))
+        job = jobs[-1]
+        fetch.side_effect = [TimeoutError()] if first else [b'audio', TimeoutError()]
+        try:
+            deadline = time.monotonic() + 4
+            while not fetch.await_count:
+                assert not job.done() and time.monotonic() < deadline
+                pump()
+                time.sleep(.005)
+            if not first:
+                check(['第一句'], False)
+            release.touch()
+            job.result(timeout=3)
+            tts.tts_text_priority_thread()
+        finally:
+            fetch.side_effect = None
+        assert session.audio_failed
+        assert [c.args[1]['request']['text'] for c in fetch.await_args_list] == (
+            ['第一句'] if first else ['第一句', '第二句'])
+        stop = tts.tts_audio_queue.get_nowait()
+        assert stop[3] == conn.sentence_id and tts.tts_audio_queue.empty()
+
+        async def duplicate(raw):
+            if json.loads(raw).get('text') == notice:
+                # Re-enter with a duplicate stop during the first notification.
+                sent.side_effect = None
+                await out.sendAudioMessage(conn, *stop)
+
+        if mode == 'tts-abort':
+            with patch.object(out, '_wait_for_audio_completion', handleAbortMessage):
+                asyncio.run(out.sendAudioMessage(conn, *stop))
+        else:
+            sent.side_effect = duplicate
+            try:
+                asyncio.run(out.sendAudioMessage(conn, *stop))
+            finally:
+                sent.side_effect = None
+            asyncio.run(out.sendAudioMessage(conn, *stop))
+        messages = [json.loads(c.args[0]) for c in sent.await_args_list]
+        captions = [] if first else ['第一句']
+        if mode != 'tts-abort':
+            captions.append(notice)
+        assert [m.get('state', m['type']) for m in messages] == (
+            ['stt', 'start'] + ['sentence_start'] * len(captions) + ['stop'])
+        assert [m['text'] for m in messages[2:-1]] == captions
+        assert [c.args[1] for c in out.sendAudio.await_args_list if c.args[1]] == (
+            [] if first else [b'frame'])
+        assert session.active is None and list(session.history) == before
+        assert tts.tts_text_queue.empty() and tts.tts_audio_queue.empty()
+        conn.chat.assert_not_called()
+        conn.intent.detect_intent.assert_not_called()
+
     with ThreadPoolExecutor(1) as pool, patch.dict(os.environ, SPROUT_CODEX_STREAM='1'):
         conn.executor = SimpleNamespace(submit=submit)
         trial('success', '請說兩句', '第一句。第二句。', ['第一句', '第二句'])
         trial('drop', '斷線測試', None, ['第一句', '目前無法取得回答', '請稍後再試'])
         trial('abort', '取消測試', None, ['第一句'])
         trial('recover', 'What next?', 'New answer!', ['New answer'])
-    assert (root / 'invocations').read_text().splitlines() == ['app'] * 4
-    print('PASS four simulated App Server calls, early audio, EOF, interrupt, stale deltas and recovery')
+        assert (root / 'invocations').read_text().splitlines() == ['app'] * 4
+        print('PASS four simulated App Server calls, early audio, EOF, interrupt, stale deltas and recovery')
+        for mode in ('tts-first', 'tts-second', 'tts-abort'):
+            tts_failure(mode)
+        trial('recover', 'Can we continue?', 'New answer!', ['New answer'])
+        assert (root / 'invocations').read_text().splitlines() == ['app'] * 8
+        print('PASS first/second TTS timeout, one caption, no retry, abort during drain and recovery')
 
 
 if __name__ == '__main__':

@@ -159,10 +159,32 @@ HOOKS = {
 }
 
 
+# Only the strict profile owns this session and can distinguish cancellation
+# from a synthesis failure. Emit a caption after queued audio drains, before stop.
+FAILURE_CAPTION = ('        # 停止音频发送循环（仅在流控器已初始化时调用）', '''
+        session = owned_session(conn)
+        if session is not None and not conn.client_abort:
+            with session.lock:
+                notify = (session.active is not None and session.sentence_id == current_sentence_id
+                          and session.audio_failed)
+                if getattr(session, "notice_sent", None) == current_sentence_id:
+                    return
+                if notify:
+                    session.notice_sent = current_sentence_id
+            if notify:
+                await send_tts_message(conn, "sentence_start", "語音播放中斷，請再試一次。")
+                if current_sentence_id != conn.sentence_id or conn.client_abort:
+                    return
+
+''')
+
+
 def integrate(filename, source, vps_only=False):
+    hooks = HOOKS.get(filename, ())
     if vps_only:
         # prepare() has already verified the complete source against the pinned SHA.
         if filename == 'core/handle/sendAudioHandle.py':
+            hooks = [*hooks, FAILURE_CAPTION]
             source = source.replace('f"发送第一段语音: {text}"', '"发送第一段语音"')
             source = source.replace('发送音频消息: {sentenceType}, {text}', '发送音频消息: {sentenceType}')
         if filename == 'core/handle/intentHandler.py':
@@ -194,7 +216,7 @@ def integrate(filename, source, vps_only=False):
         if filename in HOOKS:
             source = 'from core.providers.llm.sprout_gpt.vps_only import owned_session\n' + source
 
-    for anchor, insertion in HOOKS.get(filename, ()):
+    for anchor, insertion in hooks:
         if vps_only:
             # Bind once so a later lookup cannot resolve to a foreign session.
             for owner in ('self.conn', 'conn', 'self'):
