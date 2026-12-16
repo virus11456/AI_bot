@@ -54,6 +54,8 @@ async def exercise(token):
     assert websockets.__version__=='15.0.1'
     host='127.0.0.1'
     mics,voices,spoken=[],[],[]
+    queued, interrupted = asyncio.Event(), asyncio.Event()
+    normal_closes = asyncio.Queue()
     async def receive(ws): return json.loads(await ws.recv())
     async def asr(ws):
         i=len(mics)
@@ -73,11 +75,21 @@ async def exercise(token):
             msg=json.loads(raw)
             if msg==dict(type='finish'):
                 await b.send(ws,'tts',state='stop')
+                await asyncio.wait_for(ws.wait_closed(), 3)
+                normal_closes.put_nowait((i, ws.close_code))
                 return
             assert msg==dict(type='text',text=CASES[i][1])
             spoken.append(i)
             await b.send(ws,'tts',state='sentence_start',text=msg['text'])
             await ws.send(SILENCE)
+            if i == 2:
+                # Overflow the default 16-frame high-water mark before abort.
+                for _ in range(31):
+                    await ws.send(SILENCE)
+                queued.set()
+                await asyncio.wait_for(ws.wait_closed(), 3)
+                interrupted.set()
+                return
             await b.send(ws,'tts',state='sentence_end',text=msg['text'])
 
     ready=asyncio.get_running_loop().create_future()
@@ -117,7 +129,10 @@ async def exercise(token):
                             if isinstance(raw,bytes):
                                 assert raw==SILENCE
                                 seen.append('opus')
-                                if i==2: await b.send(d,'abort',session_id=sid)
+                                if i==2:
+                                    assert queued.is_set() and seen.count('opus') == 1
+                                    abort_at = time.monotonic()
+                                    await b.send(d,'abort',session_id=sid)
                                 continue
                             msg=json.loads(raw)
                             assert msg['session_id']==sid
@@ -130,7 +145,14 @@ async def exercise(token):
                         if ans: want.extend([('llm','happy'),('sentence_start',ans),'opus'])
                         else: want.append(('sentence_start',b.ERROR))
                         assert seen==want+[('stop',None)],seen
+                        if i == 2:
+                            elapsed = time.monotonic() - abort_at
+                            assert elapsed < 0.5, elapsed  # detect the 1 s close timeout
+                            await asyncio.wait_for(interrupted.wait(), 0.5)
+                            print('32 queued, abort to stop (ms)', round(elapsed * 1000, 2))
                 assert mics==voices==list(range(5)) and spoken==[0,1,2,4]
+                assert sorted([await asyncio.wait_for(normal_closes.get(), 1) for _ in range(3)]) == [
+                    (0, 1000), (1, 1000), (4, 1000)]
             finally:
                 task.cancel()
                 with suppress(asyncio.CancelledError): await task

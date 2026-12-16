@@ -255,6 +255,21 @@ async def main():
         def process_redirect(self, exc):
             return exc
 
+        async def __aexit__(self, exc_type, exc, tb):
+            # On cancellation we stop consuming this turn's private socket.
+            # A full receive queue pauses TCP reads, including the peer's
+            # close reply. Don't stall the device for the close timeout.
+            if isinstance(exc, asyncio.CancelledError):
+                self.connection.transport.abort()
+                await self.connection.wait_closed()
+                return
+            try:
+                await super().__aexit__(exc_type, exc, tb)
+            except asyncio.CancelledError:  # interrupted during normal close
+                self.connection.transport.abort()
+                await self.connection.wait_closed()
+                raise
+
     def speech(url):
         require(url in (ASR, TTS))
         return Local(url, proxy=None, compression=None, max_size=16384, logger=logger,
