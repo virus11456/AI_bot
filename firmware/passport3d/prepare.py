@@ -66,7 +66,9 @@ def overlay(out):
     source.write_text(code, encoding="utf-8")
 
 
-def stage(repo, out, *, factory_profile=False, wake_word=False):
+def stage(repo, out, *, factory_profile=False, wake_word=False, vps_wss=False):
+    if vps_wss and not factory_profile:
+        raise ValueError("--vps-wss requires --factory-profile")
     if wake_word and not factory_profile:
         raise ValueError("--wake-word requires --factory-profile")
     repo = repo.resolve(strict=True)
@@ -102,6 +104,9 @@ def stage(repo, out, *, factory_profile=False, wake_word=False):
         if wake_word:
             from wake_profile import apply_wake
             apply_wake(out)
+        if vps_wss:
+            from vps_profile import apply_vps
+            apply_vps(out)
 
 
 if __name__ == "__main__":
@@ -112,6 +117,9 @@ if __name__ == "__main__":
                         help="Stage for the 15-partition factory layout without external assets or upgrades")
     parser.add_argument("--wake-word", action="store_true",
                         help="Embed the local C3 standby wake model (requires --factory-profile)")
+    parser.add_argument("--vps-wss", action="store_true",
+                        help="Only use a separately provisioned WSS voice route (requires --factory-profile)")
     args = parser.parse_args()
-    stage(args.upstream, args.output, factory_profile=args.factory_profile, wake_word=args.wake_word)
+    stage(args.upstream, args.output, factory_profile=args.factory_profile, wake_word=args.wake_word,
+          vps_wss=args.vps_wss)
     print(f"Prepared {PIN}. No compilation, flash or device access.")

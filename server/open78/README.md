@@ -25,6 +25,29 @@
 
 [回歸測試](test_wire.py)另以 32 個靜音封包驗證第一幀打斷，要求 500 毫秒內收到停止事件以攔截上述逾時，並確認正常結束的三輪關閉碼皆為 1000。這只驗證後端收到打斷訊息時的行為。已經在網路、裝置緩衝區或喇叭中的音訊無法由後端撤回，仍需驗收實機收音、插話偵測及停止延遲。
 
+## BytePlus 國際版的臺灣小何
+
+[BytePlus TTS 1.0 音色表](https://docs.byteplus.com/en/docs/byteplusvoice/voicelist)的「台湾小何」與小智開源版「灣灣小何」使用相同的 `zh_female_wanwanxiaohe_moon_bigtts`。仍須確認帳號可用性、費用與聽感。沒有開啟國際版時維持原先 8083 路徑。
+
+選用 [byteplus_tts.py](byteplus_tts.py) 後，橋接程式改連同機 `127.0.0.1:8085`，使用獨立 Bearer 與 WebSocket 子協議。它每句依序將回答文字傳至 BytePlus 亞太區的 [HTTP 串流服務](https://docs.byteplus.com/en/docs/byteplusvoice/unidirectional_tts_http)，要求 `seed-tts-1.0`、24 kHz 單聲道 PCM，將結果編成 60 毫秒 Opus 音框。HTTP 的 `X-Api-App-Key` 是文件指定的公開固定值。服務不重試、不重新導向、不改用火山引擎或其他音色。
+
+橋接程式在背景繼續讀取 GPT 文字，保留原有 CLI 逾時。文字暫存佇列最多收 31 句及一個結束標記。上一句音框在橋接端送完後才提交下一句，因此句間可能有等待時間。超出 31 句時會中止本輪，不提交第 32 句。中斷時會關閉本輪連線，已傳出的文字仍可能計費。每輪限制 360 個字元及最多 31 次分句，單句逾時 20 秒，整輪合成通道逾時 65 秒。串流途中若失敗，已播出的部分無法收回。實驗端點只適合專用低權限帳號和隔離主機，尚無全域費用上限。
+
+### 驗證與啟用條件
+
+先使用 Python 3.12、WebSockets 15.0.1 純 Python wheel 和已安裝的 libopus 執行離線測試。必要時以 `OPEN78_LIBOPUS` 指定可信任的動態函式庫。從專案根目錄執行
+
+```sh
+python3.12 -IBS server/open78/test_byteplus.py /path/to/websockets-15.0.1-py3-none-any.whl
+```
+
+這項測試以模擬 HTTPS、語音辨識及 GPT 驗證實際橋接、本機 WebSocket 和 libopus 編碼。它檢查了拒絕錯誤授權、格式與靜音，以及第一個音框後打斷並恢復。尚未使用真實供應商或裝置。
+
+**只有在確認權限及費用並取得同意後才能發起真實請求。** 使用隔離環境注入憑證，勿放入命令列、聊天、版本庫或日誌。合成程序專用的 `BYTEPLUS_TTS_API_KEY` 不得交給橋接或裝置。請移除火山引擎的授權與開關，勿同時啟動兩套合成端。
+
+- 單句檢查需合成程序設定 `OPEN78_BYTEPLUS_ENABLE=1`、`OPEN78_CONFIRM_ONE_TTS=1` 及上述 API Key。執行 `python3.12 -IBS server/open78/byteplus_tts.py --check` 只送「你好，我是小芽。」一次，僅回報首個編碼音框時間及幀數，不保存音訊。
+- 常駐實驗需另外核准，先在 Python 環境安裝 [requirements.txt](requirements.txt)。移除單句確認旗標。在橋接及合成兩個程序分別設定 `OPEN78_BYTEPLUS_ENABLE=1` 和同一組 `OPEN78_TTS_TOKEN`（另產生的安全隨機 32 bytes，使用 64 位小寫十六進位表示，與裝置權杖不同）。合成程序使用上述 API Key，執行 `python3.12 -IB server/open78/byteplus_tts.py --serve`。橋接程序仍需下方裝置授權。請勿對外公開 8085。
+
 ## 灣灣小何的合成設定
 
 先對照火山引擎的[音色表](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)及[雙向串流文件](https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh)，確認帳號可使用語音合成 1.0 的 `zh_female_wanwanxiaohe_moon_bigtts`，並核對費用。回答文字會送往火山引擎。小智控制台能選此音色，無法證明自架帳號也有使用權或聲音完全一致。

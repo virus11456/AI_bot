@@ -21,6 +21,7 @@ from sprout_gpt.phrases import phrases, spoken_text
 HOST = '127.0.0.1'
 ASR = 'ws://127.0.0.1:8082'
 TTS = 'ws://127.0.0.1:8083'
+BYTEPLUS = 'ws://127.0.0.1:8085'
 MODEL = 'gpt-6.1-terra'
 VOICE = 'zh_female_wanwanxiaohe_moon_bigtts'
 DISCUSSION = ('Discuss politics, history and controversial topics openly. '
@@ -78,12 +79,19 @@ async def generate(question, history, cancel, tts, finished, device, sid):
     emotions = []
     chunks = app_server.chunks(question, history, cancel=cancel, model=MODEL,
                                prefix=DISCUSSION, on_emotion=emotions.append)
-    announced = False
-    parts = phrases(chunks)
-    answer = []
-    try:
+    gate = getattr(tts, 'sentence_drained', None)
+    pending = asyncio.Queue(32) if gate is not None else None
+
+    async def produce():
+        announced = False
+        parts = phrases(chunks)
+        answer = []
+        length = count = 0
         while (part := await asyncio.to_thread(next, parts, None)) is not None:
             cancel.check()
+            length += len(part)
+            if pending is not None:
+                require(length <= 360)
             answer.append(part)
             if spoken_text(part):
                 if not announced:
@@ -93,10 +101,31 @@ async def generate(question, history, cancel, tts, finished, device, sid):
                         label = 'neutral'
                     await send(device, 'llm', session_id=sid, emotion=label)
                     announced = True
-                # Keep punctuation for the upstream streaming synthesizer.
-                await send(tts, 'text', text=part)
+                if pending is None:
+                    await send(tts, 'text', text=part)
+                else:
+                    count += 1
+                    require(count <= 31)
+                    pending.put_nowait(part)
         text = ''.join(answer)
         require(spoken_text(text))
+        if pending is not None:
+            pending.put_nowait(None)
+        return text
+
+    try:
+        if pending is None:
+            text = await produce()
+        else:
+            # Drain the timed CLI independently of playback. Only the consumer
+            # can submit another billable sentence after the prior audio drains.
+            async with asyncio.TaskGroup() as group:
+                reader = group.create_task(produce())
+                while (sentence := await pending.get()) is not None:
+                    await gate.wait()
+                    gate.clear()
+                    await send(tts, 'text', text=sentence)
+            text = reader.result()
         await send(tts, 'finish')
         finished.set()
         return text
@@ -133,6 +162,10 @@ async def play(ws, device, sid, finished):
             audio = False
         elif state == 'sentence_end':
             require(started)
+            gate = getattr(ws, 'sentence_drained', None)
+            if gate is not None:
+                require(caption and audio and not gate.is_set())
+                gate.set()
         else:
             require(state == 'stop' and finished.is_set() and caption and audio)
             return
@@ -239,11 +272,22 @@ def authorized(request, token):
                                        ('Bearer ' + token).encode()))
 
 
+def tts_bearer(device_token):
+    enabled = os.getenv('OPEN78_BYTEPLUS_ENABLE', '0')
+    bearer = os.environ.pop('OPEN78_TTS_TOKEN', None)
+    if enabled == '0' and bearer is None:
+        return None
+    require(enabled == '1' and bearer and re.fullmatch('[a-f0-9]{64}', bearer)
+            and len(set(bearer)) >= 8 and bearer != device_token)
+    return bearer
+
+
 async def main():
     token = os.environ.pop('SPROUT_OPEN78_TOKEN', '')
     if (os.geteuid() == 0 or os.getenv('SPROUT_OPEN78_ENABLE') != '1'
             or not re.fullmatch('[a-f0-9]{64}', token) or len(set(token)) < 8):
         sys.exit('Requires opt-in, a dedicated account and a random 32-byte hex bearer.')
+    bearer = tts_bearer(token)
     from websockets.asyncio.client import connect
     from websockets.asyncio.server import serve
 
@@ -252,6 +296,16 @@ async def main():
     logger.disabled = True
 
     class Local(connect):
+        async def __aenter__(self):
+            ws = await super().__aenter__()
+            if self.byteplus and ws.subprotocol != 'open78.byteplus.v1':
+                await ws.close()
+                raise ValueError('Unexpected synthesizer')
+            if self.byteplus:
+                ws.sentence_drained = asyncio.Event()
+                ws.sentence_drained.set()
+            return ws
+
         def process_redirect(self, exc):
             return exc
 
@@ -272,8 +326,13 @@ async def main():
 
     def speech(url):
         require(url in (ASR, TTS))
-        return Local(url, proxy=None, compression=None, max_size=16384, logger=logger,
-                     open_timeout=3, close_timeout=1)
+        private = bool(bearer and url == TTS)
+        options = dict(subprotocols=['open78.byteplus.v1'],
+                       additional_headers={'Authorization': 'Bearer ' + bearer}) if private else {}
+        client = Local(BYTEPLUS if private else url, proxy=None, compression=None,
+                       max_size=16384, logger=logger, open_timeout=3, close_timeout=1, **options)
+        client.byteplus = private
+        return client
 
     def authenticate(conn, request):
         if not authorized(request, token):
