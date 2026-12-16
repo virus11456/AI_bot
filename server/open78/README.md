@@ -19,6 +19,47 @@
 
 兩欄都從提交該輪測試輸入起算，包含每輪獨立啟動 CLI 和模擬語音程序的時間。[先前四輪測試](../../docs/xiaozhi.md#codex-app-server-文字串流)共用一個臨時對話，量測首段文字及該輪結束時間，兩組數字不可直接比較。這次未使用真實辨識、合成或裝置，無法推算實機延遲或判定兩輪時間差的原因。
 
+## 離線語音辨識
+
+2026-12-16 在 VPS 以 CPU 執行[辨識驗收程式](check_asr.py)。每次重新啟動 Python，載入模型後依序辨識同一組 [中文](../../tests/tw.aiff)及[英文](../../tests/en.aiff)範例。六筆轉錄均非空，正規化後的完整問句皆符合預期。中文容許指定的簡繁字形，英文忽略大小寫，兩者均整理標點和空白。
+
+| 執行順序 | 匯入與載入模型（毫秒） | 中文（毫秒） | 英文（毫秒） |
+| --- | ---: | ---: | ---: |
+| 1 | 37632 | 781 | 352 |
+| 2 | 9903 | 398 | 345 |
+| 3 | 12762 | 456 | 349 |
+
+辨識計時從啟動 `manual` 模式前開始，將已轉成小端 PCM 的整段音訊分批送入辨識程序，手動結束後核對文字。沒有等待即時錄音，也沒有測自動靜音判斷、裝置麥克風、Opus、GPT 或合成服務。重複兩段音檔不足以估算一般辨識率或實機回應時間。
+
+### 重現辨識測試
+
+使用小端序環境、非 root 帳號及獨立 Python 3.12 環境。依據套用補丁後的 `staged/asr-worker/requirements.txt` 準備套件。實測使用 FunASR 1.2.6、PyTorch 與 torchaudio 2.6.0+cpu、NumPy 1.26.4、ModelScope 1.40.3。先取得並核對以下版本的模型資料，只需權重與設定，不執行模型庫的程式。
+
+| 暫存子目錄 | 模型版本 | 必要檔案 |
+| --- | --- | --- |
+| `model/` | [FunAudioLLM/SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall/tree/5c832606f520694f6dc5aa0135cc1be9d62db9b3) | `model.pt`、`am.mvn`、`config.yaml`、`configuration.json`、`chn_jpn_yue_eng_ko_spectok.bpe.model` |
+| `vad/` | [funasr/fsmn-vad](https://huggingface.co/funasr/fsmn-vad/tree/df20e6b30c653645fa4ff125cacfcabd1020a669) | `model.pt`、`am.mvn`、`config.yaml`、`configuration.json` |
+
+尚未確認這份 VAD 權重與上游指定的 ModelScope `v2.0.4` 完全相同。以下指令從本專案根目錄開始，`XIAOZHI78` 為上方指定的原作者原始碼目錄。將 `ASR_LAB` 設為兩個專案之外的新暫存目錄，內含表中的 `model/` 與 `vad/`。啟用已準備好的獨立環境後執行。
+
+```sh
+(
+  set -eu
+  project="$PWD"
+  cd "${ASR_LAB:?}"
+  python3.12 -IBS "$project/server/open78/apply.py" "${XIAOZHI78:?}" staged
+  mkdir tests
+  cp "$project/tests/tw.aiff" "$project/tests/en.aiff" tests/
+  export TORCH_FORCE_WEIGHTS_ONLY_LOAD=1
+  export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+  for run in 1 2 3; do
+    python3.12 -IB "$project/server/open78/check_asr.py"
+  done
+)
+```
+
+每次需看到 `ASR78 tw 1 1` 與 `ASR78 en 1 1`，最後一欄為毫秒，退出碼應為 0。測試不印轉錄原文。結束後清除本次使用的暫存副本和模型資料。
+
 ## 離線重現
 
 在本專案根目錄執行，使用 Python 3.12、Git 及 Node.js 24。先準備上方指定提交的乾淨原始碼，將 `XIAOZHI78` 設為該目錄的絕對路徑。測試使用合成資料，不需下載模型、登入或啟用付費服務。
