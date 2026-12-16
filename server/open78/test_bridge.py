@@ -64,10 +64,11 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                     await self.job
                 await asyncio.sleep(.001)
 
-    def chunks(self, text, history, *, model, prefix, cancel):
+    def chunks(self, text, history, *, model, prefix, cancel, on_emotion=None):
         self.calls.append((text, history, model, prefix))
         if self.mode == 'fail':
             raise RuntimeError('sensitive fixture')
+        on_emotion('happy')
         yield '第一'
         yield '句。'
         if self.mode == 'block':

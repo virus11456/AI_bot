@@ -110,7 +110,7 @@ def _events(messages, thread, turn):
     raise RuntimeError('Missing Codex completion')
 
 
-def _run(proc, check, cwd, prompt, model):
+def _run(proc, check, cwd, prompt, model, on_emotion=None):
     messages = _messages(proc.stdout, check)
 
     def send(method, number=None, **params):
@@ -142,7 +142,7 @@ def _run(proc, check, cwd, prompt, model):
     response = send('turn/start', 4, threadId=thread, input=[dict(type='text', text=prompt)],
                     model=model, effort='low')
     turn = _id(response['turn']['id'])
-    yield from stream.answer_chunks(_events(messages, thread, turn), lambda text: text)
+    yield from stream.answer_chunks(_events(messages, thread, turn), lambda text: text, on_emotion=on_emotion)
 
 
 def _environment(cwd):
@@ -161,7 +161,7 @@ def _environment(cwd):
     return env
 
 
-def chunks(text, history, *, cancel, model, prefix):
+def chunks(text, history, *, cancel, model, prefix, on_emotion=None):
     cancel.check()
     _require(model == 'gpt-6.1-terra')
     prompt = prefix + brain.prompt(text, history)
@@ -200,7 +200,7 @@ def chunks(text, history, *, cancel, model, prefix):
                 with cancel.interrupt_with(stop):
                     timer.start()
                     try:
-                        for chunk in _run(proc, check, cwd, prompt, model):
+                        for chunk in _run(proc, check, cwd, prompt, model, on_emotion):
                             check()
                             yield chunk
                     finally:

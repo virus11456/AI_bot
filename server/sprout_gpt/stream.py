@@ -60,7 +60,7 @@ def events(reply, limit):
     raise RuntimeError('Truncated or oversized GPT stream')
 
 
-def answer_chunks(events_iter, response_text):
+def answer_chunks(events_iter, response_text, *, on_emotion=None):
     # A split emotion prefix must never reach speech. Without a recognized
     # prefix wait for the final message and use the normal reply parser.
     raw = sent = ''
@@ -88,16 +88,20 @@ def answer_chunks(events_iter, response_text):
                 continue
             text = ' '.join(body.split())[:360]
             if len(text) > len(sent):
+                if not sent and on_emotion is not None:
+                    on_emotion(label.strip())
                 yield text[len(sent):]
                 sent = text
         elif kind == 'response.completed':
             final = response_text(event.get('response'))
             if raw and raw != final:
                 raise RuntimeError('GPT stream differs from final message')
-            _, answer = brain.parse_reply(final)
+            emotion, answer = brain.parse_reply(final)
             if not answer.startswith(sent):
                 raise RuntimeError('Inconsistent GPT answer')
             if len(answer) > len(sent):
+                if not sent and on_emotion is not None:
+                    on_emotion(emotion)
                 yield answer[len(sent):]
             return
         elif kind in ('error', 'response.failed', 'response.incomplete', 'response.refusal.delta'):

@@ -49,9 +49,10 @@ def fake_cli():
 
     item = dict(type='agentMessage', id='a', phase='final_answer')
     emit('item/started', item=item)
-    for part in ('hap', 'py|', text):
+    label = ('happy', 'surprised')[i]
+    for part in (label[:3], label[3:] + '|', text):
         emit('item/agentMessage/delta', itemId='a', delta=part)
-    emit('item/completed', item=dict(item, text='happy|' + text))
+    emit('item/completed', item=dict(item, text=label + '|' + text))
     emit('turn/completed', turn=dict(id='t', status='completed'))
 
 
@@ -125,10 +126,15 @@ async def exercise(staged, node):
                     continue
                 assert packet['session_id'] == sid and not {'embedding', 'url'} & packet.keys()
                 state = packet.get('state', packet['type'])
-                seen.append((state, packet.get('text')))
+                if state == 'llm':
+                    assert set(packet) == {'type', 'session_id', 'emotion'}
+                    seen.append((state, packet['emotion']))
+                else:
+                    seen.append((state, packet.get('text')))
                 if state == 'stop':
                     break
             assert seen == [('stt', question), ('start', None),
+                            ('llm', 'happy' if question == CASES[0][0] else 'surprised'),
                             ('sentence_start', text), b'frame', ('stop', None)], seen
         assert used == ['asr-server', 'tts-server'] * 2
     finally:

@@ -8,6 +8,12 @@
 2. [bridge.py](bridge.py) 取得辨識文字，加入同一連線最多四組完成的問答，交給同機 [Codex App Server](../sprout_gpt/app_server.py)。使用既有 ChatGPT 登入及指定的 `gpt-6.1-terra`，每輪建立臨時對話。閒置 180 秒後再問會清空短期記憶。回答失敗不轉給其他模型。
 3. 文字分句後交給原專案的合成前端，指定[灣灣小何](https://github.com/78/xiaozhi/blob/8b965a8d3ee81131bcbd8586b85582b485ab2fb4/tts-server/tts-list.js#L79-L83)。前端向火山引擎請求合成，送回字幕與 24 kHz Opus。合成失敗不自動重送。已送出的文字仍可能計費。
 
+## 原廠表情事件
+
+橋接程式在第一句送去合成前，先將同一輪 GPT 回答開頭的表情標記轉成一次 `llm` 事件，帶上連線的 `session_id` 及 `emotion`。朗讀、字幕及短期記憶只使用回答正文。缺少標記、未知表情及裝置保留的 `sleepy` 圖示都使用 `neutral`。打斷後仍在工作的舊執行緒無法直接寫入裝置。已送出的事件無法撤回。
+
+離線測試涵蓋分段標記、第二輪切換表情、異常標記及打斷後遲到的結果。測試核對封包順序，實機動畫仍待驗證。下方兩輪 VPS 紀錄來自加入表情事件之前的版本。
+
 ## VPS 隔離實測（2026-12-16）
 
 `b1a34f4` 的橋接程式以兩輪合成測試文字呼叫真實 GPT，兩輪字幕答案與模擬音框順序均符合預期，沒有重試。英文追問正確使用了上一輪的資訊。
@@ -67,8 +73,17 @@
 ```sh
 python3.12 -IBS server/open78/test_patch.py "$XIAOZHI78"
 python3.12 -IBS server/open78/test_bridge.py
+python3.12 -IBS server/open78/test_emotion.py
 python3.12 -IBS server/open78/test_chain.py "$XIAOZHI78"
 ```
+
+另可在隔離電腦以非 root 帳號測試真實 WebSocket 傳輸。將最後一個參數換成已核對的本機 websockets 15.0.1 純 Python 套件檔路徑。測試僅於 127.0.0.1 開啟臨時連線，無需安裝套件。
+
+```sh
+python3.12 -IBS server/open78/test_wire.py . /path/to/websockets-15.0.1-py3-none-any.whl
+```
+
+此測試確認未授權連線收到 401，並用五次模擬 CLI 呼叫驗證中英文追問、打斷、拒絕模型改道及恢復。其中四輪各核對表情、字幕和 Opus 靜音封包，改道的一輪只顯示錯誤提示。辨識與合成均由測試程式模擬，未連接真實模型或驗證實機播音。
 
 如需查看實際修改結果，執行 `python3.12 -IBS server/open78/apply.py "$XIAOZHI78" ./open78-lab`。目標必須尚不存在，且位於來源樹之外。工具核對 13 個檔案的 SHA-256 後才對新副本套用 [upstream.patch](upstream.patch)。請勿把生成的環境、登入檔或金鑰提交到版本庫。
 

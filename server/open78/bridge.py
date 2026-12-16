@@ -15,7 +15,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sprout_gpt import app_server, stream
+from sprout_gpt import app_server, brain, stream
 from sprout_gpt.phrases import phrases, spoken_text
 
 HOST = '127.0.0.1'
@@ -71,9 +71,14 @@ async def recognize(connect, mode, audio):
         return text.strip()
 
 
-async def generate(question, history, cancel, tts, finished):
+async def generate(question, history, cancel, tts, finished, device, sid):
     # The synchronous CLI reader runs off-loop. Cancellation kills its process group.
-    chunks = app_server.chunks(question, history, cancel=cancel, model=MODEL, prefix=DISCUSSION)
+    # Worker threads may outlive an interrupted turn. They can only record
+    # metadata locally. The session task alone may send a display event.
+    emotions = []
+    chunks = app_server.chunks(question, history, cancel=cancel, model=MODEL,
+                               prefix=DISCUSSION, on_emotion=emotions.append)
+    announced = False
     parts = phrases(chunks)
     answer = []
     try:
@@ -81,6 +86,13 @@ async def generate(question, history, cancel, tts, finished):
             cancel.check()
             answer.append(part)
             if spoken_text(part):
+                if not announced:
+                    label = emotions[0] if emotions else 'neutral'
+                    # The Passport display reserves sleepy for the system icon.
+                    if label not in brain.EMOTIONS or label == 'sleepy':
+                        label = 'neutral'
+                    await send(device, 'llm', session_id=sid, emotion=label)
+                    announced = True
                 # Keep punctuation for the upstream streaming synthesizer.
                 await send(tts, 'text', text=part)
         text = ''.join(answer)
@@ -152,7 +164,7 @@ async def session(device, connect):
                 started = True
                 finished = asyncio.Event()
                 async with asyncio.TaskGroup() as group:
-                    result = group.create_task(generate(question, list(history), cancel, ws, finished))
+                    result = group.create_task(generate(question, list(history), cancel, ws, finished, device, sid))
                     group.create_task(play(ws, device, sid, finished))
         except Exception:
             # No retries, secondary provider, request dumps or raw diagnostics.
