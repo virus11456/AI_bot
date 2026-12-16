@@ -1,4 +1,5 @@
 // Host-only display doubles. No ESP-IDF dependencies or audio devices.
+#include <initializer_list>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -150,6 +151,36 @@ int main() {
         d.SetStatus("listening");
         tick(kDeviceStateListening);
         expect(Mode::Listening);
+        // open78 sends tts/start before GPT has produced any words.
+        d.SetChatMessage("user", "你好");
+        tick(kDeviceStateSpeaking);
+        expect(Mode::Thinking);
+        d.SetStatus("說話中");
+        d.SetEmotion("happy");
+        d.SetChatMessage("assistant", "");
+        for (int i = 0; i < 16; ++i) {
+            tick(kDeviceStateSpeaking);
+            expect(Mode::Thinking);
+        }
+        d.SetChatMessage("assistant", "你好！");
+        tick(kDeviceStateSpeaking);
+        expect(Mode::Speaking);
+        // Abort before the first caption. No tick is required between states.
+        for (DeviceState stop : {kDeviceStateListening, kDeviceStateIdle}) {
+            d.SetChatMessage("user", "another question");
+            tick(kDeviceStateSpeaking);
+            d.SetStatus("speaking");
+            tick(kDeviceStateSpeaking);
+            expect(Mode::Thinking);
+            Application::GetInstance().state = stop;
+            d.SetStatus(stop == kDeviceStateIdle ? "idle" : "listening");
+            tick(stop);
+            expect(stop == kDeviceStateIdle ? Mode::Idle : Mode::Listening);
+            // A fresh reply without a transcript still uses the mouth animation.
+            tick(kDeviceStateSpeaking);
+            expect(Mode::Speaking);
+        }
+        assert(attempts == 1 && allocations == 1);
         tick(kDeviceStateActivating);
         assert(avatar.hidden && !d.label.hidden);
         d.SetEmotion("warning");

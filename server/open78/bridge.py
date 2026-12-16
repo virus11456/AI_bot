@@ -110,7 +110,12 @@ async def play(ws, device, sid, finished):
         raw = await ws.recv()
         if isinstance(raw, bytes):
             require(started and caption and 0 < len(raw) <= 4096)
+            # Buffered recv/send may both complete without yielding. Give the
+            # control reader a cancellation point before any subsequent caption
+            # or frame. Rebase each deadline so stalls never accrue burst credit.
+            deadline = time.monotonic() + AUDIO['frame_duration'] / 1000
             await device.send(raw)
+            await asyncio.sleep(max(0, deadline - time.monotonic()))
             audio = True
             continue
         msg = parse(raw)

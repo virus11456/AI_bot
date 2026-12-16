@@ -8,6 +8,14 @@
 2. [bridge.py](bridge.py) 取得辨識文字，加入同一連線最多四組完成的問答，交給同機 [Codex App Server](../sprout_gpt/app_server.py)。使用既有 ChatGPT 登入及指定的 `gpt-6.1-terra`，每輪建立臨時對話。閒置 180 秒後再問會清空短期記憶。回答失敗不轉給其他模型。
 3. 文字分句後交給原專案的合成前端，指定[灣灣小何](https://github.com/78/xiaozhi/blob/8b965a8d3ee81131bcbd8586b85582b485ab2fb4/tts-server/tts-list.js#L79-L83)。前端向火山引擎請求合成，送回字幕與 24 kHz Opus。合成失敗不自動重送。已送出的文字仍可能計費。
 
+## 連續播音與打斷
+
+第一個 Opus 音框立即送出。每次開始送音框時，以單調時鐘設定 60 毫秒後的期限。傳送結束後等待剩餘時間，讓控制訊息有機會打斷這一輪，再處理下一個音框、字幕或結束事件。如果傳送本身已超時，交還一次事件迴圈控制權，再從下一幀重新計時。這會讓正常結束事件等到末幀的播放時段過去，也可能因排程延遲拉長整輪時間。
+
+[離線測試](test_pacing.py)先排好 32 個模擬音框、兩句字幕及停止事件。第一幀送出時發出打斷，基準版 `84e5da0` 送出全部 32 幀，新版只送出 1 幀且沒有送出第二句字幕。在末幀送出時打斷也不會寫入該輪記憶。兩種情境都會關閉舊連線，下一輪能正常回答。另以模擬時鐘讓第二幀傳送阻塞 240 毫秒，四幀開始傳送的時點分別為 0、60、300、360 毫秒。
+
+這只驗證後端收到打斷訊息時的行為。已經在網路、裝置緩衝區或喇叭中的音訊無法由後端撤回，仍需驗收實機收音、插話偵測及停止延遲。
+
 ## 灣灣小何的合成設定
 
 先對照火山引擎的[音色表](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)及[雙向串流文件](https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh)，確認帳號可使用語音合成 1.0 的 `zh_female_wanwanxiaohe_moon_bigtts`，並核對費用。回答文字會送往火山引擎。小智控制台能選此音色，無法證明自架帳號也有使用權或聲音完全一致。
@@ -97,6 +105,7 @@
 ```sh
 python3.12 -IBS server/open78/test_patch.py "$XIAOZHI78"
 python3.12 -IBS server/open78/test_bridge.py
+python3.12 -IBS server/open78/test_pacing.py
 python3.12 -IBS server/open78/test_emotion.py
 python3.12 -IBS server/open78/test_chain.py "$XIAOZHI78"
 ```

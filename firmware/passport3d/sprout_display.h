@@ -73,12 +73,20 @@ public:
     }
 
     void SetChatMessage(const char* role, const char* content) override {
-        waiting_.store(role && !std::strcmp(role, "user") && content && *content);
+        if (role && !std::strcmp(role, "assistant")) {
+            if (content && *content) waiting_.store(false);
+        } else {
+            waiting_.store(role && !std::strcmp(role, "user") && content && *content);
+        }
         SpiLcdDisplay::SetChatMessage(role, content);
     }
 
     void SetStatus(const char* status) override {
-        waiting_.store(false);
+        // tts/start switches to Speaking before the first caption arrives.
+        // A stop or abort resets on entry to Listening or Idle, even between ticks.
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {
+            waiting_.store(false);
+        }
         SpiLcdDisplay::SetStatus(status);
     }
 
@@ -180,7 +188,7 @@ private:
                 mode = waiting_.load() ? Mode::Thinking : Mode::Listening;
                 break;
             case kDeviceStateSpeaking:
-                mode = Mode::Speaking;
+                mode = waiting_.load() ? Mode::Thinking : Mode::Speaking;
                 break;
             default:
                 Restore();
