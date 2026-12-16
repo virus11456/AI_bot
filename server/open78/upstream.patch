@@ -320,10 +320,10 @@ index d089669..9223ddf 100644
  soundfile
  websocket_client
 diff --git orig/tts-server/app.js new/tts-server/app.js
-index bf4b91b..ae93bd3 100644
+index bf4b91b..8858374 100644
 --- orig/tts-server/app.js
 +++ new/tts-server/app.js
-@@ -4,10 +4,10 @@ const { OpusEncoder } = require('@discordjs/opus');
+@@ -4,10 +4,9 @@ const { OpusEncoder } = require('@discordjs/opus');
  const { ttsList } = require('./tts-list');
  const { BytedanceTtsClient } = require('./bytedance_tts');
 -const { DashscopeTtsClient } = require('./dashscope_tts');
@@ -333,14 +333,13 @@ index bf4b91b..ae93bd3 100644
 -  dashscope: DashscopeTtsClient,
 -};
 +const VOICE = 'zh_female_wanwanxiaohe_moon_bigtts';
-+if (process.env.OPEN78_ENABLE_TTS !== '1' ||
-+    !process.env.BYTEDANCE_TTS_APP_ID?.trim() || !process.env.BYTEDANCE_TTS_APP_KEY?.trim() ||
-+    !ttsList.some(item => item.voice_source === 'volcengine' && item.voice_id === VOICE)) {
++config.authHeaders(); // Reject incomplete or mixed credentials before listening.
++if (!ttsList.some(item => item.voice_source === 'volcengine' && item.voice_id === VOICE)) {
 +  throw new Error('Open78 TTS disabled or unavailable');
 +}
  
  const DEFAULT_SAMPLE_RATE = 24000;
-@@ -85,5 +85,13 @@ class RateControlSender {
+@@ -85,5 +84,13 @@ class RateControlSender {
          this.encodeAudio();
        } else {
 -        this.ws.send(JSON.stringify(this.queue.shift()));
@@ -355,7 +354,7 @@ index bf4b91b..ae93bd3 100644
 +        this.ws.send(JSON.stringify(event));
        }
      }
-@@ -120,146 +128,83 @@ class RateControlSender {
+@@ -120,146 +127,83 @@ class RateControlSender {
  }
  
 +// A connection owns one answer. Buffer only until the provider confirms start.
@@ -565,7 +564,7 @@ index bf4b91b..ae93bd3 100644
 +const wss = new WebSocket.Server({ host: '127.0.0.1', verifyClient: ({origin}) => !origin, port: config.ttsFrontendPort });
  
  wss.on('connection', (ws) => {
-@@ -267,6 +212,9 @@ wss.on('connection', (ws) => {
+@@ -267,6 +211,9 @@ wss.on('connection', (ws) => {
    const handler = new TtsSessionHandler(sender);
  
 -  ws.on('message', (message) => handler.handleMessage(message));
@@ -578,7 +577,7 @@ index bf4b91b..ae93bd3 100644
  });
  
 diff --git orig/tts-server/bytedance_tts.js new/tts-server/bytedance_tts.js
-index 7a9d6db..44f235a 100644
+index 7a9d6db..831d983 100644
 --- orig/tts-server/bytedance_tts.js
 +++ new/tts-server/bytedance_tts.js
 @@ -4,5 +4,4 @@
@@ -587,13 +586,22 @@ index 7a9d6db..44f235a 100644
 -require('dotenv').config();
  const { WebSocket } = require('ws');
  const { v4: uuidv4 } = require('uuid');
-@@ -59,5 +58,4 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -18,6 +17,7 @@ class TtsSession extends EventEmitter {
+ 
+   initParams(speaker, sampleRate) {
++    if (speaker !== "zh_female_wanwanxiaohe_moon_bigtts") throw new Error("Unsupported voice");
+     return {
+-      speaker: speaker || 'zh_female_shuangkuaisisi_moon_bigtts',
++      speaker,
+       audio_params: {
+         format: 'pcm',
+@@ -59,5 +59,4 @@ class BytedanceTtsClient extends EventEmitter {
      this.reqId = uuidv4();
      this.initWebSocket();
 -    console.log('reqId', this.reqId);
    }
  
-@@ -68,20 +66,13 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -68,28 +67,19 @@ class BytedanceTtsClient extends EventEmitter {
  
      this.socket.on('open', this.onOpen.bind(this));
 -    this.socket.on('message', this.onMessage.bind(this));
@@ -618,14 +626,24 @@ index 7a9d6db..44f235a 100644
 +    this.socket.terminate();
    }
  
-@@ -111,5 +102,5 @@ class BytedanceTtsClient extends EventEmitter {
+   getHeaders() {
+     return {
+-      'X-Api-App-Key': process.env.BYTEDANCE_TTS_APP_ID,
+-      'X-Api-Access-Key': process.env.BYTEDANCE_TTS_APP_KEY,
+-      'X-Api-Resource-Id': 'volc.service_type.10029',
+-      'X-Api-Request-Id': this.reqId
++      ...require('./config').authHeaders(),
++      'X-Api-Connect-Id': this.reqId
+     };
+   }
+@@ -111,5 +101,5 @@ class BytedanceTtsClient extends EventEmitter {
        handler.call(this, data);
      } else {
 -      console.error('Unknown message type:', messageType, data.toString());
 +      this.emit('error', new Error('Unknown provider message'));
      }
    }
-@@ -133,8 +124,5 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -133,8 +123,5 @@ class BytedanceTtsClient extends EventEmitter {
  
    parseErrorResponse(data) {
 -    const errorCode = data.readUInt32BE(4);
@@ -635,21 +653,21 @@ index 7a9d6db..44f235a 100644
 +    this.emit('error', new Error('TTS provider error'));
    }
  
-@@ -199,5 +187,5 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -199,5 +186,5 @@ class BytedanceTtsClient extends EventEmitter {
      const session = this.sessions.get(sessionId);
      if (!session) {
 -      console.error('Session not found:', sessionId);
 +      this.emit('error', new Error('Unknown provider session'));
        return;
      }
-@@ -222,5 +210,5 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -222,5 +209,5 @@ class BytedanceTtsClient extends EventEmitter {
        handler();
      } else {
 -      console.error('Unknown event code:', eventCode);
 +      this.emit('error', new Error('Unknown provider event'));
      }
    }
-@@ -246,69 +234,5 @@ class BytedanceTtsClient extends EventEmitter {
+@@ -246,69 +233,5 @@ class BytedanceTtsClient extends EventEmitter {
    }
  
 -  static test() {
@@ -721,12 +739,28 @@ index 7a9d6db..44f235a 100644
 -}
 \ No newline at end of file
 diff --git orig/tts-server/config.js new/tts-server/config.js
-index dbfca9a..3dd8d84 100644
+index dbfca9a..8c63127 100644
 --- orig/tts-server/config.js
 +++ new/tts-server/config.js
-@@ -1,4 +1,4 @@
- module.exports = {
-   // ttsFrontendPort: 8083,
+@@ -1,4 +1,17 @@
+-module.exports = {
+-  // ttsFrontendPort: 8083,
 -  ttsFrontendPort: process.env.NODE_ENV=='dev' ? 8183 : 8083,
-+  ttsFrontendPort: 8083,
- };
+-};
++function authHeaders() {
++  const {OPEN78_ENABLE_TTS: enabled, VOLCENGINE_TTS_API_KEY: key,
++         BYTEDANCE_TTS_APP_ID: id, BYTEDANCE_TTS_APP_KEY: token} = process.env;
++  const valid = value => typeof value === 'string' && /^[!-~]+$/.test(value);
++  if (enabled === '1') {
++    if (valid(key) && id === undefined && token === undefined) {
++      return {'X-Api-Key': key, 'X-Api-Resource-Id': 'seed-tts-1.0'};
++    }
++    if (key === undefined && valid(id) && valid(token)) {
++      return {'X-Api-App-Id': id, 'X-Api-Access-Key': token,
++              'X-Api-Resource-Id': 'seed-tts-1.0'};
++    }
++  }
++  throw new Error('Open78 TTS disabled or unavailable');
++}
++
++module.exports = {ttsFrontendPort: 8083, authHeaders};

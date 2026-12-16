@@ -8,6 +8,21 @@
 2. [bridge.py](bridge.py) 取得辨識文字，加入同一連線最多四組完成的問答，交給同機 [Codex App Server](../sprout_gpt/app_server.py)。使用既有 ChatGPT 登入及指定的 `gpt-6.1-terra`，每輪建立臨時對話。閒置 180 秒後再問會清空短期記憶。回答失敗不轉給其他模型。
 3. 文字分句後交給原專案的合成前端，指定[灣灣小何](https://github.com/78/xiaozhi/blob/8b965a8d3ee81131bcbd8586b85582b485ab2fb4/tts-server/tts-list.js#L79-L83)。前端向火山引擎請求合成，送回字幕與 24 kHz Opus。合成失敗不自動重送。已送出的文字仍可能計費。
 
+## 灣灣小何的合成設定
+
+先對照火山引擎的[音色表](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)及[雙向串流文件](https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh)，確認帳號可使用語音合成 1.0 的 `zh_female_wanwanxiaohe_moon_bigtts`，並核對費用。回答文字會送往火山引擎。小智控制台能選此音色，無法證明自架帳號也有使用權或聲音完全一致。
+
+只有在同意使用服務後才為合成程序設定 `OPEN78_ENABLE_TTS=1`，並從下列兩種方式擇一。另一組環境變數須完全移除，即使留空也會拒絕啟動。請透過私密環境注入憑證，勿寫入版本庫、日誌或命令列。
+
+| 控制台 | 合成程序需要的環境變數 | 資源代碼 |
+| --- | --- | --- |
+| 新版 | `VOLCENGINE_TTS_API_KEY` | `seed-tts-1.0` |
+| 舊版 | `BYTEDANCE_TTS_APP_ID` 和 `BYTEDANCE_TTS_APP_KEY`（Access Token） | `seed-tts-1.0` |
+
+雙向串流新版採 `X-Api-Key`，舊版依現行文件改用 `X-Api-App-Id` 和 `X-Api-Access-Key`。兩者都以 `X-Api-Connect-Id` 標記連線。離線測試使用假憑證和模擬供應商，分別驗證請求標頭、音色、取消與失敗後不重送，並核對 15 組未啟用或無效設定均在監聽前遭拒。
+
+**單次真實合成可能計費。** 確認授權及費用且取得明確同意後，使用非 root 帳號與 Node.js 24，為下方匯出的 `open78-lab/tts-server` 準備好 `ws`、`uuid`。只對本次程序額外設定 `OPEN78_CONFIRM_ONE_TTS=1`，在專案根目錄執行 `node server/open78/check_tts.cjs ./open78-lab`。它只送出「你好，我是小芽。」一次，20 秒逾時，檢查要求的 24 kHz 單聲道 PCM 有足夠的非靜音訊號，不儲存音檔。通過仍無法確認實際聽感、英文效果或裝置播音。
+
 ## 原廠表情事件
 
 橋接程式在第一句送去合成前，先將同一輪 GPT 回答開頭的表情標記轉成一次 `llm` 事件，帶上連線的 `session_id` 及 `emotion`。朗讀、字幕及短期記憶只使用回答正文。缺少標記、未知表情及裝置保留的 `sleepy` 圖示都使用 `neutral`。打斷後仍在工作的舊執行緒無法直接寫入裝置。已送出的事件無法撤回。
@@ -86,6 +101,8 @@ python3.12 -IBS server/open78/test_emotion.py
 python3.12 -IBS server/open78/test_chain.py "$XIAOZHI78"
 ```
 
+音訊測試另需 libopus。若系統找不到函式庫，將 `OPEN78_LIBOPUS` 設為可信任的動態函式庫路徑，再執行 `python3.12 -IBS server/open78/test_tts_audio.py "$XIAOZHI78"`。模擬供應商回傳中英文範例，由 Node 替身核對 PCM 並回傳 libopus 預編碼的封包，再以 libopus 解碼。中文與英文分別為 32 和 21 個音框，尚未驗證正式 Node 原生模組或真實合成。
+
 另可在隔離電腦以非 root 帳號測試真實 WebSocket 傳輸。將最後一個參數換成已核對的本機 websockets 15.0.1 純 Python 套件檔路徑。測試僅於 127.0.0.1 開啟臨時連線，無需安裝套件。
 
 ```sh
@@ -104,7 +121,7 @@ python3.12 -IBS server/open78/test_wire.py . /path/to/websockets-15.0.1-py3-none
 | --- | --- |
 | 匯出副本的 asr-server/app.js | Node.js 依賴與 Opus 原生模組。8081 供辨識工作程序連入，8082 供橋接程式送音訊 |
 | 匯出副本的 asr-worker/app.py | 另建 Python 環境，需 VAD、SenseVoiceSmall 與相容的 PyTorch。可用 `OPEN78_DEVICE` 選 cpu 或 cuda |
-| 匯出副本的 tts-server/app.js | 8083。需供應商授權、`BYTEDANCE_TTS_APP_ID`、`BYTEDANCE_TTS_APP_KEY` 及明確設定 `OPEN78_ENABLE_TTS=1`。只讓合成程序取得所需憑證 |
+| 匯出副本的 tts-server/app.js | 8083。依照[合成設定](#灣灣小何的合成設定)選用一組憑證，僅供合成程序使用 |
 | 本目錄 bridge.py | 8084 的 `/xiaozhi/v1/`。依賴 [requirements.txt](requirements.txt)，需非 root 專用帳號、無自訂 Codex 設定、`SPROUT_OPEN78_ENABLE=1` 與隨機 32 位元組的小寫十六進位 `SPROUT_OPEN78_TOKEN`。測試端使用 Bearer 驗證及 Protocol-Version 1 |
 
 **驗收界線**　模擬前端及文字流程不能驗證實際辨識率、音色、延遲或實機。官方雲端目前的辨識模型和帳號授權未經核實。此入口沒有移植官方長期記憶、角色、聲紋、MCP 裝置控制或 OTA。請勿據此變更實機連線。

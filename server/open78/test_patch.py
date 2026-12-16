@@ -43,7 +43,11 @@ class Provider extends Socket {
   constructor(url, options) {
     super();
     assert.equal(url,'wss://openspeech.bytedance.com/api/v3/tts/bidirection');
-    assert.equal(options.headers['X-Api-Access-Key'],'fake');
+    const auth = process.argv[1] === 'modern'
+      ? {'X-Api-Key':'fake-modern','X-Api-Resource-Id':'seed-tts-1.0'}
+      : {'X-Api-App-Id':'fake-id','X-Api-Access-Key':'fake-token',
+         'X-Api-Resource-Id':'seed-tts-1.0'};
+    assert.deepEqual(options.headers,{...auth,'X-Api-Connect-Id':'s'});
     upstream.push(this);
   }
   event(code, data={}){
@@ -82,10 +86,28 @@ assert.deepEqual(user.sent,[{type:'text',text:'sentinel'}]);
 user.close();
 assert.equal(worker.sent.at(-1).type,'finish');
 
-assert.throws(()=>require('./tts-server/app'), /disabled/);
+const modern={VOLCENGINE_TTS_API_KEY:'fake-modern'};
+const id={BYTEDANCE_TTS_APP_ID:'fake-id'}, token={BYTEDANCE_TTS_APP_KEY:'fake-token'};
+const legacy={...id,...token};
+function configure(env){
+  for(const name of Object.keys({...modern,...legacy}))delete process.env[name];
+  Object.assign(process.env,env);
+}
+for(const env of [{}, modern, legacy]){
+  configure(env);
+  assert.throws(()=>require('./tts-server/app'), /disabled/);
+}
 process.env.OPEN78_ENABLE_TTS='1';
-assert.throws(()=>require('./tts-server/app'), /disabled/);
-process.env.BYTEDANCE_TTS_APP_ID=process.env.BYTEDANCE_TTS_APP_KEY='fake';
+for(const env of [{},id,token,{...modern,...id},{...modern,...token},{...modern,...legacy},
+                  {...modern,BYTEDANCE_TTS_APP_ID:''},{...legacy,VOLCENGINE_TTS_API_KEY:''},
+                  {VOLCENGINE_TTS_API_KEY:' '},{VOLCENGINE_TTS_API_KEY:'fake\r\nheader'},
+                  {...id,BYTEDANCE_TTS_APP_KEY:' '},{...token,BYTEDANCE_TTS_APP_ID:''}]){
+  configure(env);
+  assert.throws(()=>require('./tts-server/app'), /disabled/);
+}
+assert(!servers.has(8083));
+assert.equal(upstream.length,0);
+configure(process.argv[1]==='modern'?modern:legacy);
 require('./tts-server/app');
 const voice='zh_female_wanwanxiaohe_moon_bigtts';
 function open(name=voice){
@@ -121,7 +143,7 @@ const failure=open(), bad=upstream.at(-1);
 bad.event(50); bad.event(150); bad.event(153,{text:'sentinel'});
 assert.equal(failure.readyState,3);
 assert.equal(upstream.length,3);
-assert(!output.join('').includes('sentinel'));
+assert(!/sentinel|fake/.test(output.join('')));
 """
 
 
@@ -162,7 +184,9 @@ def test(source):
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
             check_worker(root)
         assert 'sentinel' not in stdout.getvalue()
-        subprocess.run(['node','-e',NODE],cwd=root,env={'PATH':os.environ['PATH']},check=True,timeout=10)
+        for mode in ('legacy','modern'):
+            subprocess.run(['node','-e',NODE,mode],cwd=root,env={'PATH':os.environ['PATH']},
+                           check=True,timeout=10)
         bad = Path(tmp)/'bad'
         shutil.copytree(root,bad)
         try:
