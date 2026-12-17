@@ -187,6 +187,81 @@ class Cases(unittest.IsolatedAsyncioTestCase):
             await ws.send('abort')
             self.assertEqual(json.loads(await ws.recv()), {'type':'stop','aborted':True})
 
+    async def check_busy(self, stage):
+        release = threading.Event()
+        async with self.server(), self.connect() as ws:
+            prior = lab.sample('tw')
+            first = await self.send(ws, prior)
+            self.assertEqual(first.count(AUDIO), 2)
+            self.assertEqual(self.dispatch[0][1], [])
+            self.assertEqual(len(list(self.engine.directory.iterdir())), 1)
+            expected = [['為什麼海水是鹹的？', '第一句。Next!']]
+            original = getattr(self.engine, stage)
+            def blocked(value):
+                self.started.set()
+                if not release.wait(4):
+                    raise TimeoutError()
+                return original(value)
+            setattr(self.engine, stage, blocked)
+            try:
+                await ws.send(INPUT)
+                self.assertTrue(await asyncio.to_thread(self.started.wait, 1))
+                await ws.send('abort')
+                if stage == 'voice':
+                    self.assertEqual(json.loads(await ws.recv())['type'], 'stt')
+                    self.assertEqual(json.loads(await ws.recv())['type'], 'emotion')
+                self.assertEqual(json.loads(await ws.recv()), {'type':'stop','aborted':True})
+                for _ in range(2):
+                    self.assertEqual(await self.send(ws), [
+                        {'type':'error','text':lab.BUSY}, {'type':'stop'}])
+                self.assertEqual(len(self.dispatch), 1 + int(stage == 'voice'))
+                if stage == 'voice':
+                    self.assertEqual(self.dispatch[1][1], expected)
+                self.assertEqual(len(list(self.engine.directory.iterdir())), 2)
+            finally:
+                release.set()
+            async with asyncio.timeout(1):
+                while self.engine.asr_job.busy() or self.engine.tts_job.busy():
+                    await asyncio.sleep(.001)
+            setattr(self.engine, stage, original)
+            events = await self.send(ws)
+            self.assertEqual(events.count(AUDIO), 2)
+            self.assertEqual(len(self.dispatch), 2 + int(stage == 'voice'))
+            self.assertEqual(self.dispatch[-1][1], expected)
+            self.assertEqual(len(list(self.engine.directory.iterdir())), 3)
+
+    async def test_busy_recognition(self):
+        await self.check_busy('recognize')
+
+    async def test_busy_synthesis(self):
+        await self.check_busy('voice')
+
+    async def test_cancel_queued(self):
+        gate = lab.Inference()
+        calls = []
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(1) as pool:
+            release = threading.Event()
+            pool.submit(release.wait, 3)
+            try:
+                with patch.object(loop, 'run_in_executor',
+                                  lambda _, fn: asyncio.wrap_future(pool.submit(fn))):
+                    task = asyncio.create_task(gate.run(calls.append, 'stale'))
+                    await asyncio.sleep(0)
+                    self.assertTrue(gate.busy())
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertTrue(gate.busy())
+            finally:
+                release.set()
+        async with asyncio.timeout(1):
+            while gate.busy():
+                await asyncio.sleep(.001)
+        self.assertEqual(calls, [])
+        await gate.run(calls.append, 'new')
+        self.assertEqual(calls, ['new'])
+
     async def test_timeout(self):
         async with self.server(), self.connect() as ws:
             self.mode = 'block'

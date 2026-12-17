@@ -24,6 +24,7 @@ HOST = '127.0.0.1'
 PORT = 18086
 TIMEOUT = 65
 LIMIT = '本次試講額度已用完。'
+BUSY = '上一輪語音仍在收尾，請稍後再說一次。這次不扣名額。'
 SAMPLES = {
     'tw': '112c69f3a9d1444bcd3de2ace2b788d97dc2a72f4417905c6636da026d839df8',
     'en': '87493b50a3e44a320891c71de46adb95e21d02ac70265edd4635a497baf66be8',
@@ -85,19 +86,37 @@ def load_asr(root):
     return recognize
 
 
-def guarded(function):
-    # A cancelled task cannot terminate native CPU inference. Prevent concurrent
-    # access to the same model while that inference finishes.
-    lock = threading.Lock()
+class Inference:
+    """Track queued and running work even when its turn is cancelled."""
+    def __init__(self):
+        self.future = None
 
-    def run(value):
-        if not lock.acquire(blocking=False):
-            raise RuntimeError('Model busy')
+    def busy(self):
+        return self.future is not None and not self.future.done()
+
+    async def run(self, function, value):
+        b.require(not self.busy())
+        cancelled = threading.Event()
+
+        def worker():
+            if not cancelled.is_set():
+                return function(value)
+
+        # One event loop owns admission. Shield the actual work so cancellation
+        # cannot mark a running native call as complete. Skip stale queued jobs.
+        future = self.future = asyncio.get_running_loop().run_in_executor(None, worker)
+        future.add_done_callback(self._release)
         try:
-            return function(value)
-        finally:
-            lock.release()
-    return run
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def _release(self, future):
+        if not future.cancelled():
+            future.exception()  # Observe failures after the waiting turn has gone.
+        if self.future is future:
+            self.future = None
 
 
 def valid_token(token):
@@ -115,8 +134,10 @@ class Lab:
     def __init__(self, root, mode, recognize, voice, report=lambda _: None):
         self.directory = root / '.prime-usage'
         self.mode = mode
-        self.recognize = guarded(recognize)
-        self.voice = guarded(voice)
+        self.recognize = recognize
+        self.voice = voice
+        self.asr_job = Inference()
+        self.tts_job = Inference()
         self.busy = False
         self.report = report
 
@@ -154,7 +175,7 @@ class Lab:
                 if total == 0:
                     label = labels[0] if labels and labels[0] in b.brain.EMOTIONS else 'neutral'
                     await b.send(ws, 'emotion', emotion=label)
-                pcm = await asyncio.to_thread(self.voice, part)
+                pcm = await self.tts_job.run(self.voice, part)
                 b.require(type(pcm) is bytes and 3200 <= len(pcm) <= 640000 and len(pcm) % 2 == 0)
                 total += len(pcm)
                 b.require(total <= 1920000 and any(pcm))
@@ -176,6 +197,9 @@ class Lab:
             try:
                 async with asyncio.timeout(TIMEOUT):
                     b.require(isinstance(raw, bytes) and 9600 <= len(raw) <= 384000 and len(raw) % 2 == 0)
+                    if self.asr_job.busy() or self.tts_job.busy():
+                        error = BUSY
+                        raise RuntimeError()
                     language = None
                     if self.mode != 'serve':
                         language = next(examples, None)
@@ -186,7 +210,7 @@ class Lab:
                     if time.monotonic() - last >= 180:
                         history.clear()
                     stage = 'ASR'
-                    question = await asyncio.to_thread(self.recognize, raw)
+                    question = await self.asr_job.run(self.recognize, raw)
                     b.require(isinstance(question, str) and 1 <= len(question) <= 480
                               and b.spoken_text(question))
                     if language:

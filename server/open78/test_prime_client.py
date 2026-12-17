@@ -128,10 +128,13 @@ class TestPage(unittest.TestCase):
 const assert=require('node:assert/strict'), nodes={}, events={}, sent=[]
 const window={addEventListener(k,f){events[k]=f}}
 const document={...window,querySelector(k){return nodes[k]??={getContext(){return {clearRect(){},fillRect(){}}}}}}
-const matchMedia=()=>({matches:false}), setInterval=()=>{}
+const matchMedia=()=>({matches:false}), intervals=new Map()
+const setInterval=(fn,ms)=>intervals.set(ms,fn)
 const location={host:'127.0.0.1:18087'}
 let stopped=0, cancelled=0, src, source, node
 class WebSocket {
+  static OPEN=1
+  readyState=1
   constructor(url){assert.equal(url,'ws://127.0.0.1:18087/voice')}
   send(data){sent.push(data)}
   close(){}
@@ -153,7 +156,12 @@ class AudioWorkletNode {
   connect(){}
   disconnect(){}
 }
-const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){stopped++}}]}}}}
+let track,clock=1234
+const performance={now:()=>clock}
+const navigator={mediaDevices:{getUserMedia(){
+  const current=track={stop(){stopped++},readyState:'live'}
+  return {getTracks:()=>[current]}
+}}}
 """
         after = """
 ;(async()=>{
@@ -169,15 +177,30 @@ const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){sto
   await listen()
   assert.equal(phase,'record')
   node.port.onmessage({data:new Float32Array(4800).fill(.5)})
+  assert.ok(meter.value>0)
+  assert.equal($('#monitor').hidden,false)
   action.onclick()
+  assert.equal(meter.value,0)
+  assert.equal($('#monitor').hidden,true)
   assert.equal(stopped,1)
   assert.equal(sent[1].length,4800)
   assert.equal(sent[1][0],16384)
   assert.equal(phase,'wait')
+  clock+=326
   msg({type:'stt',text:'問題'})
+  assert.equal(timing.textContent,'辨識 0.33 秒 · 已等候 0.33 秒')
+  clock+=5000
+  intervals.get(200)()
+  assert.equal(timing.textContent,'辨識 0.33 秒 · 已等候 5.33 秒')
   msg({type:'emotion',emotion:'happy'})
+  assert.equal($('#status').textContent,'正在合成語音')
   msg({type:'caption',text:'回答'})
+  clock+=1022
   receive(new ArrayBuffer(9600))
+  assert.equal(timing.textContent,'辨識 0.33 秒 · 首段抵達 6.35 秒')
+  clock+=1000
+  intervals.get(200)()
+  assert.equal(timing.textContent,'辨識 0.33 秒 · 首段抵達 6.35 秒')
   assert.equal(phase,'play')
   assert.equal(face,1)
   action.onclick()
@@ -187,6 +210,9 @@ const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){sto
   receive(new ArrayBuffer(9600))
   msg({type:'stop'})
   assert.equal(phase,'abort')
+  clock+=200
+  intervals.get(200)()
+  assert.equal(timing.textContent,'')
   assert.equal($('#answer').textContent,'回答')
   assert.equal(playing.size,0)
   msg({type:'stop',aborted:true})
@@ -199,6 +225,7 @@ const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){sto
   assert.equal(sent.length,3)
   await listen()
   node.port.onmessage({data:new Float32Array(5000)})
+  assert.equal(meter.value,0)
   finish()
   assert.equal(stopped,3)
   assert.equal(sent.length,3)
@@ -214,6 +241,16 @@ const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){sto
   assert.equal(phase,'idle')
   assert.equal($('#answer').textContent,'New')
   await listen()
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  finish()
+  msg({type:'stt',text:'等待時打斷'})
+  interrupt()
+  clock+=200
+  intervals.get(200)()
+  assert.equal(timing.textContent,'')
+  msg({type:'stop',aborted:true})
+  assert.equal(phase,'idle')
+  await listen()
   node.port.onmessage({data:new Float32Array(4900).fill(.6)})
   finish()
   msg({type:'caption',text:'Test'})
@@ -226,8 +263,60 @@ const navigator={mediaDevices:{getUserMedia(){return {getTracks:()=>[{stop(){sto
   assert.equal(phase,'idle')
   await listen()
   events.pagehide()
-  assert.equal(stopped,6)
+  assert.equal(stopped,7)
   assert.equal(phase,'done')
+  assert.equal(timing.textContent,'')
+  // A new page session. Disconnecting the microphone must not submit partial audio.
+  linkForTest()
+  function linkForTest(){
+    pin.value='012345678912'
+    link()
+    socket.onopen()
+    msg({type:'ready'})
+  }
+  const beforeLoss=sent.length
+  await listen()
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  const lost=track
+  lost.onended()
+  assert.equal(stopped,8)
+  assert.equal(phase,'idle')
+  assert.equal(recording,null)
+  assert.equal(sent.length,beforeLoss)
+  await listen()
+  lost.onended()
+  assert.equal(phase,'record')
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  track.readyState='ended'
+  finish()
+  assert.equal(stopped,9)
+  assert.equal(sent.length,beforeLoss)
+  await listen()
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  finish()
+  msg({type:'stt',text:'重試'})
+  msg({type:'error',text:'失敗'})
+  msg({type:'stop'})
+  assert.equal(phase,'idle')
+  assert.equal(timing.textContent,'')
+  await listen()
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  finish()
+  assert.equal(sent.length,beforeLoss+2)
+  assert.equal(timing.textContent,'已等候 0.00 秒')
+  socket.onclose({code:1006})
+  assert.equal(phase,'done')
+  assert.equal(timing.textContent,'')
+  assert.equal(pending,false)
+  linkForTest()
+  await listen()
+  node.port.onmessage({data:new Float32Array(8000).fill(.25)})
+  socket.readyState=2
+  const sentBeforeClose=sent.length
+  finish()
+  assert.equal(phase,'done')
+  assert.equal(sent.length,sentBeforeClose)
+  assert.equal(recording,null)
 })().catch(e=>{console.error(e);process.exit(1)})
 """
         subprocess.run(['node', '-'], input=before + js + after, text=True, timeout=8, check=True)

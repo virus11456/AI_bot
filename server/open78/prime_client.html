@@ -15,6 +15,8 @@ figure{margin:0;padding:16px;background:#172624;border-radius:16px;color:#ffcd87
 canvas{image-rendering:pixelated;width:min(192px,40vw);display:block;margin:auto}
 figcaption{font-weight:650;letter-spacing:1px}
 progress{accent-color:#ffac45;width:100%;height:8px}
+#feedback{font-size:14px;color:#e8ede7;font-variant-numeric:tabular-nums;min-height:1.6em}
+meter{width:50%;vertical-align:middle}
 dl{text-align:left;padding:0 9px;overflow-wrap:anywhere;margin:18px 0}
 dt{font-size:13px;font-weight:700;color:#826343}
 dd{margin:2px 0 14px;line-height:1.5}
@@ -32,6 +34,7 @@ footer{margin-top:20px;text-align:left}
 <figure>
 <canvas width="32" height="32" aria-label="橘色小芽"></canvas>
 <figcaption id="status" role="status">請輸入本次試講 PIN</figcaption>
+<div id="feedback"><label id="monitor" hidden>收音 <meter min="0" max="1" value="0"></meter></label><span id="timing"></span></div>
 <progress max="12" value="0" hidden aria-label="已錄音秒數"></progress>
 </figure>
 <dl aria-live="polite">
@@ -53,6 +56,21 @@ const $=s=>document.querySelector(s)
 const pin=$('#pin'), action=$('#action'), cancel=$('#cancel'), bar=$('progress'), graphics=$('canvas').getContext('2d')
 let phase='login', frame=0, face=0, socket, context, worklet, recording, timeout
 let pending=false, playing=new Set(), until=0, failure='', caption='', hasAudio=false
+const timing=$('#timing'), meter=$('meter')
+let sentAt=null, transcriptAt=null
+function resetTiming(){
+  sentAt=transcriptAt=null
+  timing.textContent=''
+}
+function elapsed(){
+  return ((performance.now()-sentAt)/1000).toFixed(2)
+}
+function updateTime(first=false){
+  if(sentAt===null||hasAudio)return
+  timing.textContent=(transcriptAt===null?'':'辨識 '+transcriptAt+' 秒 · ')+
+    (first?'首段抵達 ':'已等候 ')+elapsed()+' 秒'
+}
+setInterval(updateTime,200)
 function draw(){
   const mode=phase==='record'?21:phase==='wait'?11:phase==='play'?22:face
   const rows=art[mode*16+(matchMedia('(prefers-reduced-motion: reduce)').matches?0:frame++%16)]
@@ -69,11 +87,13 @@ function show(state,msg){
   action.disabled=['link','abort','done'].includes(state)
   pin.hidden=state!=='login'
   cancel.hidden=bar.hidden=state!=='record'
+  $('#monitor').hidden=state!=='record'
   draw()
 }
 function release(){
   const r=recording
   recording=null
+  meter.value=0
   if(!r)return
   clearTimeout(r.timer)
   r.stream?.getTracks().forEach(t=>t.stop())
@@ -86,6 +106,8 @@ function silence(){
   until=0
 }
 function end(msg){
+  resetTiming()
+  pending=false
   clearTimeout(timeout)
   release()
   silence()
@@ -113,6 +135,7 @@ function link(){
 function complete(){
   if(!pending&&!playing.size){
     clearTimeout(timeout)
+    if(!hasAudio||failure)resetTiming()
     show('idle',failure||(!hasAudio?'沒有收到語音':'可以繼續問我'))
   }
 }
@@ -132,19 +155,27 @@ function receive(packet){
     pending=false
     complete()
   }else if(msg?.type==='error'){
+    resetTiming()
     silence()
     failure=msg.text
     $('#answer').textContent=failure
   }else if(!failure){
     if(msg?.type==='stt'){
+      transcriptAt=elapsed()
+      updateTime()
       $('#question').textContent=msg.text
       show('wait','讓我想一下')
     }else if(msg?.type==='emotion'){
       face=Math.max(0,names.indexOf(msg.emotion))
+      show('wait','正在合成語音')
     }else if(msg?.type==='caption'){
       caption+=msg.text
       $('#answer').textContent=caption
     }else if(packet instanceof ArrayBuffer && caption && packet.byteLength && !(packet.byteLength%2)){
+      if(!hasAudio){
+        updateTime(true)
+        sentAt=null
+      }
       const samples=new Int16Array(packet), buffer=context.createBuffer(1,samples.length,16000)
       buffer.copyToChannel(Float32Array.from(samples,s=>s/32768),0)
       const src=context.createBufferSource()
@@ -161,6 +192,7 @@ function receive(packet){
   }
 }
 function interrupt(){
+  resetTiming()
   if(phase==='mic'||phase==='record'){
     release()
     show('idle','已取消，沒有送出錄音')
@@ -174,9 +206,17 @@ function interrupt(){
     timeout=setTimeout(()=>end('停止逾時，已中斷連線'),8000)
   }
 }
+function lostMic(r){
+  if(recording!==r)return
+  release()
+  show('idle','麥克風已中斷，請接好後再試。錄音未送出')
+}
 function finish(){
   const r=recording
   if(!r||phase!=='record')return
+  if(document.hidden){interrupt();return}
+  if(r.stream.getTracks().some(t=>t.readyState==='ended')){lostMic(r);return}
+  if(socket?.readyState!==WebSocket.OPEN){end('連線已結束，錄音未送出');return}
   release()
   if(r.n<4800||r.peak<.002){show('idle','沒聽清楚，請再說一次');return}
   pending=true
@@ -185,10 +225,13 @@ function finish(){
   $('#question').textContent='…'
   $('#answer').textContent='…'
   show('wait','正在辨識')
+  sentAt=performance.now()
+  updateTime()
   socket.send(r.samples.slice(0,r.n))
   timeout=setTimeout(()=>end('等候逾時，已中斷連線'),140000)
 }
 async function listen(){
+  resetTiming()
   const r=recording={samples:new Int16Array(192000),n:0,peak:0}
   face=0
   show('mic','請允許使用麥克風')
@@ -205,16 +248,28 @@ async function listen(){
     const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true}})
     if(recording!==r){stream.getTracks().forEach(t=>t.stop());return}
     r.stream=stream
+    for(const track of stream.getTracks()){
+      track.onended=()=>lostMic(r)
+      if(track.readyState==='ended'){lostMic(r);return}
+    }
     r.input=context.createMediaStreamSource(stream)
     r.node=new AudioWorkletNode(context,'mic')
     r.node.port.onmessage=({data})=>{
       if(recording!==r)return
+      let peak=0
       for(const sample of data){
+        peak=Math.max(peak,Math.abs(sample))
         r.peak=Math.max(r.peak,Math.abs(sample))
         r.samples[r.n++]=Math.round(32767*Math.max(-1,Math.min(1,sample)))
         if(r.n===r.samples.length){finish();return}
       }
-      bar.value=r.n/16000
+      r.level=Math.max(r.level||0,peak)
+      if(r.n-(r.last||0)>=800){
+        meter.value=Math.min(1,Math.sqrt(r.level))
+        bar.value=r.n/16000
+        r.last=r.n
+        r.level=0
+      }
     }
     r.input.connect(r.node).connect(context.destination)
     r.timer=setTimeout(finish,12000)
