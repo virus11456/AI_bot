@@ -1,11 +1,13 @@
 """Offline stdio integration with an isolated fake executable."""
 import io
+from concurrent.futures import Future, ThreadPoolExecutor, CancelledError
 import json
 import os
 from pathlib import Path
 import shlex
 import sys
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -51,6 +53,7 @@ if case == 'model': config['model']='other'
 if case == 'storage': config['thread']['ephemeral']=False
 if case == 'write': config['sandbox']['type']='workspaceWrite'
 if case == 'approval': config['approvalPolicy']='on-request'
+if case == 'delay': time.sleep(.12)
 emit(id=3,result=config)
 turn=read('turn/start')
 (home/'called').touch()
@@ -90,9 +93,10 @@ class AppServerTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, env, clear=True))
         self.cancel = stream.Cancellation()
 
-    def run_case(self, case):
+    def run_case(self, case, text='Hi', mark=None):
         (self.home / 'case').write_text(case)
-        return app.chunks('Hi', [['a','b']], model='gpt-6.1-terra', prefix='RULE ', cancel=self.cancel)
+        return app.chunks(text, [['a','b']], model='gpt-6.1-terra', prefix='RULE ',
+                          cancel=self.cancel, mark=mark)
 
     def check_reaped(self):
         pid = int((self.home/'pid').read_text())
@@ -103,6 +107,82 @@ class AppServerTest(unittest.TestCase):
         self.assertEqual(list(self.run_case('ok')), ['One!', ' Two.'])
         self.assertEqual(list(self.run_case('late')), ['One! Two.'])
         self.check_reaped()
+
+    def test_delayed_input_equivalence(self):
+        # Same 120 ms simulated setup and same simulated 240 ms ASR.
+        # Check event ordering rather than imposing a latency threshold on CI.
+        # Exclude the first execution cost of the newly generated fake binary.
+        self.assertEqual(list(self.run_case('ok')), ['One!', ' Two.'])
+        self.check_reaped()
+        for overlap in (False, True):
+            (self.home/'called').unlink(missing_ok=True)
+            marks = []
+            def mark(name):
+                marks.append(name)
+            transcription = Future()
+            with ThreadPoolExecutor(1) as pool, patch.object(app, 'TIMEOUT', 4):
+                start = time.monotonic()
+                if overlap:
+                    result = pool.submit(list, self.run_case('delay', transcription, mark))
+                time.sleep(.24)
+                if overlap:
+                    # Synchronize even on slow hosts before releasing the input.
+                    limit = time.monotonic() + 2
+                    while not marks and time.monotonic() < limit:
+                        time.sleep(.005)
+                    self.assertEqual(marks, ['ready'])
+                    self.assertFalse(result.done())
+                    self.assertFalse((self.home/'called').exists())
+                    transcription.set_result('Hi')
+                else:
+                    result = pool.submit(list, self.run_case('delay', 'Hi', mark))
+                self.assertEqual(result.result(timeout=3), ['One!', ' Two.'])
+                self.assertEqual(marks, ['ready', 'submit', 'delta'])
+                self.assertTrue((self.home/'called').exists())
+                self.check_reaped()
+                print('FAKE_CLI', 'overlap' if overlap else 'serial',
+                      round((time.monotonic() - start) * 1000), 'ms')
+
+    def test_invalid_pending_input_never_submitted(self):
+        for reason, expected in [('cancel', CancelledError), ('error', ValueError),
+                                 ('empty', ValueError), ('bad-provider', RuntimeError)]:
+            with self.subTest(reason=reason), patch.object(app, 'TIMEOUT', 2):
+                transcript = Future()
+                marks = []
+                if reason == 'cancel':
+                    transcript.cancel()
+                elif reason == 'error':
+                    transcript.set_exception(ValueError('no speech'))
+                else:
+                    transcript.set_result('Hi' if reason == 'bad-provider' else '  ')
+                case = 'provider' if reason == 'bad-provider' else 'ok'
+                with self.assertRaises(expected):
+                    list(self.run_case(case, transcript, marks.append))
+                self.assertEqual(marks, [] if case == 'provider' else ['ready'])
+                self.assertFalse((self.home/'called').exists())
+                self.check_reaped()
+
+    def test_cancel_or_expire_while_waiting_for_asr(self):
+        for abort in (False, True):
+            with self.subTest(abort=abort), patch.object(app, 'TIMEOUT', 3 if abort else 1):
+                transcript, ready, marks = Future(), Event(), []
+                def mark(name):
+                    marks.append(name)
+                    if name == 'ready':
+                        ready.set()
+                with ThreadPoolExecutor(1) as pool:
+                    result = pool.submit(list, self.run_case('ok', transcript, mark))
+                    try:
+                        self.assertTrue(ready.wait(2))
+                        if abort:
+                            self.cancel.cancel()
+                        with self.assertRaises(stream.Cancelled if abort else brain.GPTTimeoutError):
+                            result.result(timeout=2)
+                        self.assertEqual(marks, ['ready'])
+                        self.assertFalse((self.home/'called').exists())
+                        self.check_reaped()
+                    finally:
+                        transcript.cancel()
 
     def test_reject_before_question(self):
         for case in ('api', 'provider', 'model', 'storage', 'write', 'approval'):

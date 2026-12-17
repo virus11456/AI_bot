@@ -1,4 +1,5 @@
 """One ephemeral, text-only Codex App Server per strict speech turn."""
+from concurrent.futures import Future
 from contextlib import suppress
 import json
 import os
@@ -6,7 +7,8 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
-from threading import Timer
+from threading import Event, Timer
+from time import monotonic
 
 from . import brain, stream
 
@@ -110,7 +112,7 @@ def _events(messages, thread, turn):
     raise RuntimeError('Missing Codex completion')
 
 
-def _run(proc, check, cwd, prompt, model, on_emotion=None):
+def _run(proc, check, cwd, get_prompt, model, on_emotion, mark):
     messages = _messages(proc.stdout, check)
 
     def send(method, number=None, **params):
@@ -139,6 +141,12 @@ def _run(proc, check, cwd, prompt, model, on_emotion=None):
              and config['thread']['ephemeral'] is True and config['approvalPolicy'] == 'never'
              and config['sandbox']['type'] == 'readOnly')
     thread = _id(config['thread']['id'])
+    if mark is not None:
+        mark('ready')
+    prompt = get_prompt()
+    check()
+    if mark is not None:
+        mark('submit')
     response = send('turn/start', 4, threadId=thread, input=[dict(type='text', text=prompt)],
                     model=model, effort='low')
     turn = _id(response['turn']['id'])
@@ -161,10 +169,23 @@ def _environment(cwd):
     return env
 
 
-def chunks(text, history, *, cancel, model, prefix, on_emotion=None):
+def chunks(text, history, *, cancel, model, prefix, on_emotion=None, mark=None):
+    """A transcript Future allows setup during ASR, never speculative generation."""
     cancel.check()
     _require(model == 'gpt-6.1-terra')
-    prompt = prefix + brain.prompt(text, history)
+    if isinstance(text, Future):
+        wake = Event()
+        text.add_done_callback(lambda _: wake.set())
+        def get_prompt():
+            wake.wait(max(0, deadline - monotonic()))
+            check()
+            _require(text.done())
+            return prefix + brain.prompt(text.result(), history)
+    else:
+        prompt = prefix + brain.prompt(text, history)
+        wake = None
+        def get_prompt():
+            return prompt
     args = ['codex', 'app-server', '--stdio', '-c', 'web_search="disabled"']
     for feature in _DISABLED:
         args.extend(['--disable', feature])
@@ -174,6 +195,8 @@ def chunks(text, history, *, cancel, model, prefix, on_emotion=None):
                               stderr=subprocess.DEVNULL) as proc:
             # Keep the group leader unreaped until all stop hooks are detached.
             def stop():
+                if wake is not None:
+                    wake.set()
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -192,16 +215,21 @@ def chunks(text, history, *, cancel, model, prefix, on_emotion=None):
 
             def check():
                 cancel.check()
-                if expired:
+                if expired or monotonic() >= deadline:
                     raise brain.GPTTimeoutError('GPT timed out') from None
 
+            deadline = monotonic() + TIMEOUT
             timer = Timer(TIMEOUT, timeout)
             try:
                 with cancel.interrupt_with(stop):
                     timer.start()
                     try:
-                        for chunk in _run(proc, check, cwd, prompt, model, on_emotion):
+                        first = True
+                        for chunk in _run(proc, check, cwd, get_prompt, model, on_emotion, mark):
                             check()
+                            if first and mark is not None:
+                                mark('delta')
+                                first = False
                             yield chunk
                     finally:
                         timer.cancel()

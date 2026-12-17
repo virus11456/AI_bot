@@ -1,10 +1,12 @@
 """Fake local voice + GPT, exercising real loopback WebSockets and quotas."""
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,13 +35,30 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.mode = 'ok'
         self.started = threading.Event()
         self.interrupted = threading.Event()
+        self.ready = threading.Event()
+        self.released = threading.Event()
+        self.warm = []
         self.enterContext(patch.object(lab.b.app_server, 'chunks', self.chunks))
 
-    def chunks(self, question, history, *, model, prefix, cancel, on_emotion):
+    def chunks(self, question, history, *, model, prefix, cancel, on_emotion, mark=None):
+        if mark:
+            mark('ready')
+        if isinstance(question, Future):
+            self.warm.append((question, cancel))
+            self.ready.set()
+            try:
+                question = question.result(2)
+            finally:
+                self.released.set()
+            cancel.check()
+        if mark:
+            mark('submit')
         self.dispatch.append((question, history, model, prefix))
         if self.mode == 'fail':
             raise RuntimeError(SECRET)
         on_emotion('happy')
+        if mark and self.mode != 'no_delta':
+            mark('delta')
         yield '第一句。'
         if self.mode == 'block':
             with cancel.interrupt_with(self.interrupted.set):
@@ -63,8 +82,9 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                 lab.sample('en'): 'Why is the sky blue?'}.get(raw, '問句')
 
     @asynccontextmanager
-    async def server(self, mode='serve'):
-        self.engine = lab.Lab(self.root, mode, self.transcribe, self.voice, self.log.append)
+    async def server(self, mode='serve', *, overlap=False):
+        self.engine = lab.Lab(self.root, mode, self.transcribe, self.voice,
+                              self.log.append, overlap=overlap)
         async with lab.listener(self.engine, self.token, 0) as s:
             self.port = s.sockets[0].getsockname()[1]
             self.address = f'ws://127.0.0.1:{self.port}/voice'
@@ -92,6 +112,154 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(pool.map(lambda _: lab.claim(slots, mode), range(30))), n)
         self.assertEqual(len(list(slots.iterdir())), 6)
         self.assertTrue(all(x.stat().st_size == 0 for x in slots.iterdir()))
+
+    def test_cli_smoke_without_models(self):
+        # -S removes third-party modules. Reach the ASR boundary, then fail closed.
+        for overlap in ('0', '1'):
+            env = dict(HOME=str(self.root), TMPDIR=str(self.root), PATH=str(self.root),
+                       PRIME_LAB_ENABLE='1', PRIME_TEST_EPHEMERAL_PORT='1',
+                       PRIME_OVERLAP=overlap)
+            result = subprocess.run(
+                [sys.executable, '-IBS', str(Path(lab.__file__).resolve()), '--selftest'],
+                cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout.splitlines(), ['ASR_LOAD', 'STOPPED ModuleNotFoundError'])
+            self.assertEqual(result.stderr, '')
+            self.assertFalse((self.root / '.prime-usage').exists())
+
+    def test_options(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(lab.options('serve'), (False, lab.PORT))
+            os.environ['PRIME_OVERLAP'] = '1'
+            self.assertEqual(lab.options('preflight'), (False, lab.PORT))
+            self.assertEqual(lab.options('serve'), (True, lab.PORT))
+            os.environ['PRIME_TEST_EPHEMERAL_PORT'] = '1'
+            self.assertEqual(lab.options('selftest'), (True, 0))
+            for mode in ('preflight', 'serve'):
+                with self.assertRaises(ValueError):
+                    lab.options(mode)
+            for key in ('PRIME_OVERLAP', 'PRIME_TEST_EPHEMERAL_PORT'):
+                with patch.dict(os.environ, {key:'2'}), self.assertRaises(ValueError):
+                    lab.options('selftest')
+
+    def hold_asr(self, raw):
+        self.started.set()
+        if not self.gate.wait(3):
+            raise TimeoutError()
+        return self.transcribe(raw)
+
+    async def in_parallel(self, ws, raw=INPUT):
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+        self.engine.recognize = self.hold_asr
+        await ws.send(raw)
+        self.assertTrue(await asyncio.to_thread(self.started.wait, 1))
+        self.assertTrue(await asyncio.to_thread(self.ready.wait, 1))
+        self.assertFalse(self.dispatch)
+        self.assertFalse(self.warm[0][0].done())
+
+    async def test_overlapped_history(self):
+        async with self.server(overlap=True), self.connect() as ws:
+            await self.in_parallel(ws)
+            self.gate.set()
+            events = [await ws.recv() for _ in range(7)]
+            self.assertEqual(json.loads(events[0]), {'type':'stt', 'text':'問句'})
+            self.assertEqual(events[3], AUDIO)
+            self.assertEqual(json.loads(events[-1]), {'type':'stop'})
+            self.assertEqual(self.dispatch[0][:2], ('問句', []))
+            for _ in range(3):
+                self.assertEqual((await self.send(ws)).count(AUDIO), 2)
+            self.assertEqual(self.dispatch[-1][1], [['問句','第一句。Next!']]*3)
+            self.assertEqual((await self.send(ws))[0]['text'], lab.LIMIT)
+            self.assertEqual(len(self.warm), 4)
+
+    async def test_parallel_failed_transcript(self):
+        async with self.server('selftest', overlap=True), self.connect() as ws:
+            await self.in_parallel(ws, lab.sample('tw'))
+            self.transcribe = lambda _: '錯誤問題'
+            self.gate.set()
+            self.assertEqual(json.loads(await ws.recv()), {'type':'error','text':lab.b.ERROR})
+            self.assertEqual(json.loads(await ws.recv()), {'type':'stop'})
+            self.assertTrue(await asyncio.to_thread(self.released.wait, 1))
+            self.assertTrue(self.warm[0][0].cancelled())
+            self.assertTrue(self.warm[0][1].cancelled)
+            self.assertFalse(self.dispatch)
+
+    async def test_parallel_abort(self):
+        async with self.server(overlap=True), self.connect() as ws:
+            await self.in_parallel(ws)
+            try:
+                await ws.send('abort')
+                self.assertEqual(json.loads(await ws.recv()), {'type':'stop','aborted':True})
+                self.assertTrue(await asyncio.to_thread(self.released.wait, 1))
+                self.assertTrue(self.warm[0][0].cancelled())
+                self.assertTrue(self.warm[0][1].cancelled)
+                self.assertEqual((await self.send(ws))[0]['text'], lab.BUSY)
+                self.assertFalse(self.dispatch)
+                self.assertEqual(len(self.warm), 1)
+            finally:
+                self.gate.set()
+
+    async def test_parallel_failed_stt(self):
+        send = lab.b.send
+        async def reject(ws, kind, **fields):
+            if kind == 'stt':
+                self.assertFalse(self.warm[0][0].done())
+                raise OSError(SECRET)
+            await send(ws, kind, **fields)
+        async with self.server(overlap=True), self.connect() as ws:
+            with patch.object(lab.b, 'send', reject):
+                await self.in_parallel(ws)
+                self.gate.set()
+                self.assertEqual(json.loads(await ws.recv()), {'type':'error','text':lab.b.ERROR})
+                self.assertEqual(json.loads(await ws.recv()), {'type':'stop'})
+                self.assertTrue(await asyncio.to_thread(self.released.wait, 1))
+                self.assertTrue(self.warm[0][0].cancelled())
+                self.assertTrue(self.warm[0][1].cancelled)
+                self.assertFalse(self.dispatch)
+
+    async def test_parallel_asr_timeout(self):
+        async with self.server(overlap=True), self.connect() as ws:
+            try:
+                with patch.object(lab, 'TIMEOUT', .3):
+                    await self.in_parallel(ws)
+                    self.assertEqual(json.loads(await ws.recv()), {'type':'error','text':lab.b.ERROR})
+                    self.assertEqual(json.loads(await ws.recv()), {'type':'stop'})
+                    self.assertTrue(await asyncio.to_thread(self.released.wait, 1))
+                    self.assertTrue(self.warm[0][0].cancelled())
+                    self.assertTrue(self.warm[0][1].cancelled)
+                    self.assertFalse(self.dispatch)
+            finally:
+                self.gate.set()
+
+    async def test_overlapped_measurements(self):
+        async with self.server('preflight', overlap=True):
+            await lab.check(self.port, self.token, self.log.append)
+        self.assertFalse(self.warm)
+        self.assertFalse(self.dispatch)
+        self.log.clear()
+        async with self.server('selftest', overlap=True):
+            await lab.check(self.port, self.token, self.log.append, self.engine.times)
+        self.assertEqual(len(self.warm), 2)
+        self.assertEqual(len(self.log), 2)
+        for line in self.log:
+            fields = dict(p.split('=') for p in line.split()[1:])
+            values = [int(fields[k + '_MS']) for k in
+                      ('READY','SUBMIT','DELTA','PHRASE','SYNTH','FIRST_PCM','TOTAL')]
+            self.assertEqual(values, sorted(values))
+            self.assertGreaterEqual(min(values), 0)
+            self.assertNotIn('海水', line)
+            self.assertNotIn('sky', line)
+
+    async def test_sequential_measurements(self):
+        self.mode = 'no_delta'
+        async with self.server('selftest'):
+            await lab.check(self.port, self.token, self.log.append, self.engine.times)
+        self.assertFalse(self.warm)
+        self.assertEqual(len(self.log), 2)
+        for line in self.log:
+            self.assertIn(' DELTA_MS=NA ', line)
+            self.assertNotIn('READY_MS=NA', line)
 
     async def test_safety(self):
         for token in ('a' * 64, secrets.token_hex(31), secrets.token_hex(32).upper(), ''):

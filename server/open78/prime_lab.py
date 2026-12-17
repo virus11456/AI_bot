@@ -3,6 +3,7 @@ import argparse
 import array
 import asyncio
 from collections import deque
+from concurrent.futures import Future
 from contextlib import suppress
 import hashlib
 import io
@@ -130,8 +131,19 @@ def authorized(request, token):
             and secrets.compare_digest(headers['Authorization'].encode(), ('Bearer ' + token).encode()))
 
 
+STEPS = ('ready', 'submit', 'delta', 'phrase', 'synth')
+
+
+def options(mode):
+    overlap = os.getenv('PRIME_OVERLAP', '0')
+    ephemeral = os.getenv('PRIME_TEST_EPHEMERAL_PORT', '0')
+    b.require(overlap in ('0', '1') and ephemeral in ('0', '1'))
+    b.require(ephemeral == '0' or mode == 'selftest')
+    return overlap == '1' and mode != 'preflight', 0 if ephemeral == '1' else PORT
+
+
 class Lab:
-    def __init__(self, root, mode, recognize, voice, report=lambda _: None):
+    def __init__(self, root, mode, recognize, voice, report=lambda _: None, *, overlap=False):
         self.directory = root / '.prime-usage'
         self.mode = mode
         self.recognize = recognize
@@ -140,14 +152,24 @@ class Lab:
         self.tts_job = Inference()
         self.busy = False
         self.report = report
+        self.overlap = overlap and mode != 'preflight'
+        self.times = {}
 
     async def reply(self, ws, question, history, cancel, language):
         labels = []
+        # Record absolute times in this process only, never over the wire.
+        stamps = self.times.get(language)
+
+        def mark(key):
+            if stamps is not None and key in STEPS:
+                stamps.setdefault(key, time.monotonic())
+
         if self.mode == 'preflight':
             chunks = iter([REPLAY[language]])
         else:
             chunks = b.app_server.chunks(question, history, cancel=cancel, model=b.MODEL,
-                                         prefix=b.DISCUSSION, on_emotion=labels.append)
+                                         prefix=b.DISCUSSION, on_emotion=labels.append,
+                                         **({'mark': mark} if stamps is not None else {}))
         queue = asyncio.Queue(32)
 
         async def read():
@@ -173,9 +195,11 @@ class Lab:
             producer = group.create_task(read())
             while (part := await queue.get()) is not None:
                 if total == 0:
+                    mark('phrase')
                     label = labels[0] if labels and labels[0] in b.brain.EMOTIONS else 'neutral'
                     await b.send(ws, 'emotion', emotion=label)
                 pcm = await self.tts_job.run(self.voice, part)
+                mark('synth')
                 b.require(type(pcm) is bytes and 3200 <= len(pcm) <= 640000 and len(pcm) % 2 == 0)
                 total += len(pcm)
                 b.require(total <= 1920000 and any(pcm))
@@ -194,6 +218,7 @@ class Lab:
             error = b.ERROR
             stage = 'INPUT'
             cancel = b.stream.Cancellation()
+            pending = None
             try:
                 async with asyncio.timeout(TIMEOUT):
                     b.require(isinstance(raw, bytes) and 9600 <= len(raw) <= 384000 and len(raw) % 2 == 0)
@@ -210,15 +235,26 @@ class Lab:
                     if time.monotonic() - last >= 180:
                         history.clear()
                     stage = 'ASR'
-                    question = await self.asr_job.run(self.recognize, raw)
-                    b.require(isinstance(question, str) and 1 <= len(question) <= 480
-                              and b.spoken_text(question))
-                    if language:
-                        b.require(matches(language, question))
-                    await b.send(ws, 'stt', text=question)
-                    stage = 'REPLY'
-                    answer = await self.reply(ws, question, list(history), cancel, language)
+                    async with asyncio.TaskGroup() as group:
+                        if self.overlap:
+                            pending = Future()
+                            reply = group.create_task(self.reply(ws, pending, list(history), cancel, language))
+                        question = await self.asr_job.run(self.recognize, raw)
+                        b.require(isinstance(question, str) and 1 <= len(question) <= 480
+                                  and b.spoken_text(question))
+                        if language:
+                            b.require(matches(language, question))
+                        await b.send(ws, 'stt', text=question)
+                        stage = 'REPLY'
+                        if pending is not None:
+                            pending.set_result(question)
+                        else:
+                            reply = group.create_task(self.reply(ws, question, list(history), cancel, language))
+                    answer = reply.result()
             except Exception as exc:
+                cancel.cancel()
+                if pending is not None:
+                    pending.cancel()
                 if self.mode != 'serve':
                     while isinstance(exc, BaseExceptionGroup):
                         exc = exc.exceptions[0]
@@ -231,6 +267,8 @@ class Lab:
                 last = time.monotonic()
             finally:
                 cancel.cancel()
+                if pending is not None:
+                    pending.cancel()
 
         async def interrupt():
             if job is not None:
@@ -281,7 +319,7 @@ def listener(lab, token, port=PORT):
                  open_timeout=3, close_timeout=1)
 
 
-async def check(port, token, report):
+async def check(port, token, report, times=None):
     from websockets.asyncio.client import connect
 
     class Local(connect):
@@ -292,6 +330,8 @@ async def check(port, token, report):
                      additional_headers={'Authorization': 'Bearer ' + token}) as ws:
         for lang in SAMPLES:
             raw = sample(lang)
+            if times is not None:
+                times[lang] = {}
             t0 = time.monotonic()
             ms = lambda: round((time.monotonic() - t0) * 1000)
             await ws.send(raw)
@@ -312,11 +352,18 @@ async def check(port, token, report):
                         first = ms()
                     size += len(pcm)
                 b.require(size)
-                report(f'{lang} ASR_MS={asr} FIRST_PCM_MS={first} TOTAL_MS={ms()} SAMPLES={size//2}')
+                extra = ''
+                if times is not None:
+                    stamps = times[lang]
+                    for key in STEPS:
+                        value = round((stamps[key] - t0) * 1000) if key in stamps else 'NA'
+                        extra += f' {key.upper()}_MS={value}'
+                report(f'{lang} ASR_MS={asr}{extra} FIRST_PCM_MS={first} TOTAL_MS={ms()} SAMPLES={size//2}')
 
 
 async def main(mode, report):
     b.require(os.geteuid() and os.getenv('PRIME_LAB_ENABLE') == '1')
+    overlap, port = options(mode)
     root = Path.cwd()
     private(root)
     token = os.environ.pop('PRIME_LAB_TOKEN', '')
@@ -335,13 +382,14 @@ async def main(mode, report):
     report('VOICE_LOAD')
     voice = Voice(root)
     os.environ['HOME'] = home
-    lab = Lab(root, mode, recognize, voice, report)
-    async with listener(lab, token):
+    lab = Lab(root, mode, recognize, voice, report, overlap=overlap)
+    async with listener(lab, token, port) as server:
         report('READY ' + mode)
         if mode == 'serve':
             await asyncio.sleep(1200)
         else:
-            await check(PORT, token, report)
+            await check(server.sockets[0].getsockname()[1], token, report,
+                        lab.times if mode == 'selftest' else None)
         report('DONE ' + mode)
 
 
@@ -350,7 +398,7 @@ if __name__ == '__main__':
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ('preflight', 'selftest', 'serve'):
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode)
-    options = parser.parse_args()
+    args = parser.parse_args()
     out = os.dup(1)
     with open(os.devnull, 'w') as null:
         os.dup2(null.fileno(), 1)
@@ -362,7 +410,7 @@ if __name__ == '__main__':
         os.write(out, (line + '\n').encode())
 
     try:
-        asyncio.run(main(options.mode, report))
+        asyncio.run(main(args.mode, report))
     except BaseException as exc:
         report('STOPPED ' + type(exc).__name__)
         sys.exit(1)
