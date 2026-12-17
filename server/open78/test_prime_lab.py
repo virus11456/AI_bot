@@ -82,9 +82,9 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                 lab.sample('en'): 'Why is the sky blue?'}.get(raw, '問句')
 
     @asynccontextmanager
-    async def server(self, mode='serve', *, overlap=False):
+    async def server(self, mode='serve', *, overlap=False, resident=False):
         self.engine = lab.Lab(self.root, mode, self.transcribe, self.voice,
-                              self.log.append, overlap=overlap)
+                              self.log.append, overlap=overlap, resident=resident)
         async with lab.listener(self.engine, self.token, 0) as s:
             self.port = s.sockets[0].getsockname()[1]
             self.address = f'ws://127.0.0.1:{self.port}/voice'
@@ -115,10 +115,10 @@ class Cases(unittest.IsolatedAsyncioTestCase):
 
     def test_cli_smoke_without_models(self):
         # -S removes third-party modules. Reach the ASR boundary, then fail closed.
-        for overlap in ('0', '1'):
+        for overlap, resident in [('0', '0'), ('1', '0'), ('1', '1')]:
             env = dict(HOME=str(self.root), TMPDIR=str(self.root), PATH=str(self.root),
                        PRIME_LAB_ENABLE='1', PRIME_TEST_EPHEMERAL_PORT='1',
-                       PRIME_OVERLAP=overlap)
+                       PRIME_OVERLAP=overlap, PRIME_RESIDENT=resident)
             result = subprocess.run(
                 [sys.executable, '-IBS', str(Path(lab.__file__).resolve()), '--selftest'],
                 cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
@@ -126,6 +126,126 @@ class Cases(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.stdout.splitlines(), ['ASR_LOAD', 'STOPPED ModuleNotFoundError'])
             self.assertEqual(result.stderr, '')
             self.assertFalse((self.root / '.prime-usage').exists())
+
+    def test_resident_options(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(lab.use_resident('serve', True))
+            for mode in ('serve', 'selftest'):
+                os.environ['PRIME_RESIDENT'] = '1'
+                self.assertTrue(lab.use_resident(mode, True))
+                with self.assertRaises(ValueError):
+                    lab.use_resident(mode, False)
+                with self.assertRaises(ValueError):
+                    lab.use_resident('preflight', True)
+                os.environ['PRIME_RESIDENT'] = '2'
+                with self.assertRaises(ValueError):
+                    lab.use_resident(mode, True)
+
+    def fake_residents(self, prepare=None):
+        pool = []
+        outer = self
+        class Fake:
+            def __init__(self):
+                self.trace = []
+                self.closed = threading.Event()
+                pool.append(self)
+            def prepare(self):
+                self.trace.append('prepare')
+                outer.started.set()
+                if prepare:
+                    prepare(self)
+            def close(self):
+                self.trace.append('close')
+                self.closed.set()
+            def chunks(self, *args, **kwargs):
+                self.trace.append('turn')
+                return outer.chunks(*args, **kwargs)
+        self.enterContext(patch.object(lab, 'new_resident', Fake))
+        return pool
+
+    async def test_resident_timing(self):
+        pool = self.fake_residents(lambda _: threading.Event().wait(.05))
+        async with self.server('selftest', overlap=True, resident=True):
+            await lab.check(self.port, self.token, self.log.append,
+                            self.engine.times, self.engine.prepared)
+        self.assertEqual(len(pool), 1)
+        self.assertEqual(pool[0].trace, ['prepare', 'turn', 'turn', 'close'])
+        self.assertEqual(len(self.warm), 2)
+        self.assertEqual(len(self.dispatch), 2)
+        self.assertEqual(self.dispatch[1][1], [[self.dispatch[0][0], '第一句。Next!']])
+        fields = dict(p.split('=') for p in self.log[0].split()[1:])
+        self.assertGreaterEqual(int(fields['PREP_MS']), 35)
+        self.assertGreaterEqual(int(fields['COLD_MS']),
+                                int(fields['PREP_MS']) + int(fields['FIRST_PCM_MS']) - 1)
+        self.assertNotIn('COLD_MS', self.log[1])
+        self.assertNotIn('海水', repr(self.log))
+
+    async def test_resident_reconnect(self):
+        pool = self.fake_residents()
+        for _ in range(2):
+            async with self.server(overlap=True, resident=True), self.connect() as ws:
+                for _ in range(2):
+                    self.assertEqual((await self.send(ws)).count(AUDIO), 2)
+                self.assertEqual(self.dispatch[-2][1], [])
+            self.assertEqual(pool[-1].trace, ['prepare', 'turn', 'turn', 'close'])
+        async with self.server(overlap=True, resident=True), self.connect() as ws:
+            self.assertEqual((await self.send(ws))[0]['text'], lab.LIMIT)
+        self.assertEqual(len(pool), 2)
+        self.assertEqual(len(self.dispatch), 4)
+
+    async def test_resident_disconnect_during_setup(self):
+        pool = self.fake_residents(lambda r: r.closed.wait(3))
+        async with self.server(overlap=True, resident=True):
+            async with self.connect() as ws:
+                self.assertTrue(await asyncio.to_thread(self.started.wait, 1))
+            self.assertTrue(await asyncio.to_thread(pool[0].closed.wait, 1))
+        self.assertEqual(pool[0].trace, ['prepare', 'close'])
+        self.assertFalse(self.dispatch)
+        self.assertFalse(list(self.engine.directory.iterdir()))
+
+    async def test_resident_setup_failure(self):
+        def fail(_):
+            raise RuntimeError(SECRET)
+        pool = self.fake_residents(fail)
+        async with self.server('selftest', overlap=True, resident=True):
+            with self.assertRaises(ExceptionGroup):
+                await lab.check(self.port, self.token, self.log.append,
+                                self.engine.times, self.engine.prepared)
+        self.assertEqual(pool[0].trace, ['prepare', 'close'])
+        self.assertFalse(self.dispatch)
+        self.assertFalse(self.log)
+        self.assertFalse(list(self.engine.directory.iterdir()))
+
+    async def test_resident_abort_before_transcript(self):
+        pool = self.fake_residents()
+        async with self.server(overlap=True, resident=True), self.connect() as ws:
+            try:
+                await self.in_parallel(ws)
+                await ws.send('abort')
+                self.assertEqual(json.loads(await ws.recv()), {'type':'stop','aborted':True})
+                self.assertTrue(await asyncio.to_thread(self.released.wait, 1))
+                self.assertTrue(self.warm[0][0].cancelled())
+                self.assertTrue(self.warm[0][1].cancelled)
+                self.assertFalse(self.dispatch)
+            finally:
+                self.gate.set()
+        self.assertEqual(pool[0].trace, ['prepare', 'turn', 'close'])
+
+    async def test_resident_abort(self):
+        pool = self.fake_residents()
+        async with self.server(overlap=True, resident=True), self.connect() as ws:
+            self.mode = 'block'
+            await ws.send(INPUT)
+            while await ws.recv() != AUDIO:
+                pass
+            self.assertTrue(await asyncio.to_thread(self.started.wait, 1))
+            await ws.send('abort')
+            self.assertEqual(json.loads(await ws.recv()), {'type':'stop','aborted':True})
+            self.assertTrue(self.interrupted.is_set())
+            self.mode = 'ok'
+            self.assertEqual((await self.send(ws)).count(AUDIO), 2)
+            self.assertEqual(self.dispatch[-1][1], [])
+        self.assertEqual(pool[0].trace, ['prepare', 'turn', 'turn', 'close'])
 
     def test_options(self):
         with patch.dict(os.environ, {}, clear=True):

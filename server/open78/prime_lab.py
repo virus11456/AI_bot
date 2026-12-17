@@ -54,9 +54,18 @@ def private(path):
     b.require(st.st_uid == os.geteuid() and st.st_mode & 0o177777 == 0o40700)
 
 
+LIMITS = {'selftest': 2, 'serve': 4}
+
+
+def available(directory, mode):
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private(directory)
+    return any(not os.path.lexists(directory / (mode + str(n))) for n in range(LIMITS[mode]))
+
+
 def claim(directory, mode):
     """One empty, exclusive slot per accepted turn, shared across restarts."""
-    total = {'selftest': 2, 'serve': 4}[mode]
+    total = LIMITS[mode]
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory)
     for n in range(total):
@@ -134,6 +143,17 @@ def authorized(request, token):
 STEPS = ('ready', 'submit', 'delta', 'phrase', 'synth')
 
 
+def use_resident(mode, overlap):
+    enabled = os.getenv('PRIME_RESIDENT', '0')
+    b.require(enabled == '0' or enabled == '1' and overlap and mode in ('serve', 'selftest'))
+    return enabled == '1'
+
+
+def new_resident():
+    from sprout_gpt.resident import Resident
+    return Resident()
+
+
 def options(mode):
     overlap = os.getenv('PRIME_OVERLAP', '0')
     ephemeral = os.getenv('PRIME_TEST_EPHEMERAL_PORT', '0')
@@ -143,7 +163,7 @@ def options(mode):
 
 
 class Lab:
-    def __init__(self, root, mode, recognize, voice, report=lambda _: None, *, overlap=False):
+    def __init__(self, root, mode, recognize, voice, report=lambda _: None, *, overlap=False, resident=False):
         self.directory = root / '.prime-usage'
         self.mode = mode
         self.recognize = recognize
@@ -154,8 +174,11 @@ class Lab:
         self.report = report
         self.overlap = overlap and mode != 'preflight'
         self.times = {}
+        b.require(not resident or self.overlap and mode in LIMITS)
+        self.resident = resident
+        self.prepared = asyncio.Event()
 
-    async def reply(self, ws, question, history, cancel, language):
+    async def reply(self, ws, question, history, cancel, language, runner):
         labels = []
         # Record absolute times in this process only, never over the wire.
         stamps = self.times.get(language)
@@ -167,9 +190,10 @@ class Lab:
         if self.mode == 'preflight':
             chunks = iter([REPLAY[language]])
         else:
-            chunks = b.app_server.chunks(question, history, cancel=cancel, model=b.MODEL,
-                                         prefix=b.DISCUSSION, on_emotion=labels.append,
-                                         **({'mark': mark} if stamps is not None else {}))
+            backend = runner if self.resident else b.app_server
+            chunks = backend.chunks(question, history, cancel=cancel, model=b.MODEL,
+                                    prefix=b.DISCUSSION, on_emotion=labels.append,
+                                    **({'mark': mark} if stamps is not None else {}))
         queue = asyncio.Queue(32)
 
         async def read():
@@ -207,7 +231,7 @@ class Lab:
                 await ws.send(pcm)
         return producer.result()
 
-    async def session(self, ws):
+    async def session(self, ws, runner):
         history = deque(maxlen=4)
         last = 0
         job = None
@@ -238,7 +262,7 @@ class Lab:
                     async with asyncio.TaskGroup() as group:
                         if self.overlap:
                             pending = Future()
-                            reply = group.create_task(self.reply(ws, pending, list(history), cancel, language))
+                            reply = group.create_task(self.reply(ws, pending, list(history), cancel, language, runner))
                         question = await self.asr_job.run(self.recognize, raw)
                         b.require(isinstance(question, str) and 1 <= len(question) <= 480
                                   and b.spoken_text(question))
@@ -249,7 +273,7 @@ class Lab:
                         if pending is not None:
                             pending.set_result(question)
                         else:
-                            reply = group.create_task(self.reply(ws, question, list(history), cancel, language))
+                            reply = group.create_task(self.reply(ws, question, list(history), cancel, language, runner))
                     answer = reply.result()
             except Exception as exc:
                 cancel.cancel()
@@ -298,10 +322,32 @@ class Lab:
             await ws.close(1013)
             return
         self.busy = True
+        runner = None
         try:
-            await self.session(ws)
+            if self.resident and available(self.directory, self.mode):
+                runner = new_resident()
+                # A peer can leave while the CLI is still opening its empty thread.
+                async with asyncio.TaskGroup() as group:
+                    setup = group.create_task(asyncio.to_thread(runner.prepare))
+                    closed = group.create_task(ws.wait_closed())
+                    done, _ = await asyncio.wait((setup, closed), timeout=TIMEOUT,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if closed in done:
+                        setup.cancel()
+                        return
+                    b.require(setup in done)
+                    setup.result()
+                    closed.cancel()
+            self.prepared.set()
+            await self.session(ws, runner)
+        except Exception:
+            await ws.close(1011)
         finally:
-            self.busy = False
+            try:
+                if runner is not None:
+                    await asyncio.to_thread(runner.close)
+            finally:
+                self.busy = False
 
 
 def listener(lab, token, port=PORT):
@@ -319,7 +365,7 @@ def listener(lab, token, port=PORT):
                  open_timeout=3, close_timeout=1)
 
 
-async def check(port, token, report, times=None):
+async def check(port, token, report, times=None, prepared=None):
     from websockets.asyncio.client import connect
 
     class Local(connect):
@@ -328,6 +374,16 @@ async def check(port, token, report, times=None):
 
     async with Local(f'ws://{HOST}:{port}/voice', proxy=None, compression=None,
                      additional_headers={'Authorization': 'Bearer ' + token}) as ws:
+        connected = time.monotonic()
+        if prepared is not None:
+            async with asyncio.TaskGroup() as group:
+                ready = group.create_task(prepared.wait())
+                closed = group.create_task(ws.wait_closed())
+                done, _ = await asyncio.wait((ready, closed), timeout=TIMEOUT + 5,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                b.require(ready in done and closed not in done)
+                closed.cancel()
+        prep = round((time.monotonic() - connected) * 1000)
         for lang in SAMPLES:
             raw = sample(lang)
             if times is not None:
@@ -350,6 +406,7 @@ async def check(port, token, report, times=None):
                     b.require(isinstance(pcm, bytes) and len(pcm) >= 3200 and any(pcm))
                     if not size:
                         first = ms()
+                        cold = round((time.monotonic() - connected) * 1000)
                     size += len(pcm)
                 b.require(size)
                 extra = ''
@@ -358,12 +415,15 @@ async def check(port, token, report, times=None):
                     for key in STEPS:
                         value = round((stamps[key] - t0) * 1000) if key in stamps else 'NA'
                         extra += f' {key.upper()}_MS={value}'
+                if times is not None and lang == next(iter(SAMPLES)):
+                    extra += f' PREP_MS={prep} COLD_MS={cold}'
                 report(f'{lang} ASR_MS={asr}{extra} FIRST_PCM_MS={first} TOTAL_MS={ms()} SAMPLES={size//2}')
 
 
 async def main(mode, report):
     b.require(os.geteuid() and os.getenv('PRIME_LAB_ENABLE') == '1')
     overlap, port = options(mode)
+    resident = use_resident(mode, overlap)
     root = Path.cwd()
     private(root)
     token = os.environ.pop('PRIME_LAB_TOKEN', '')
@@ -382,14 +442,14 @@ async def main(mode, report):
     report('VOICE_LOAD')
     voice = Voice(root)
     os.environ['HOME'] = home
-    lab = Lab(root, mode, recognize, voice, report, overlap=overlap)
+    lab = Lab(root, mode, recognize, voice, report, overlap=overlap, resident=resident)
     async with listener(lab, token, port) as server:
         report('READY ' + mode)
         if mode == 'serve':
             await asyncio.sleep(1200)
         else:
             await check(server.sockets[0].getsockname()[1], token, report,
-                        lab.times if mode == 'selftest' else None)
+                        lab.times if mode == 'selftest' else None, lab.prepared)
         report('DONE ' + mode)
 
 
