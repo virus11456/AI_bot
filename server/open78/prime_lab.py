@@ -1,0 +1,344 @@
+"""Temporary PCM conversation lab. Not an OTA or Passport endpoint."""
+import argparse
+import array
+import asyncio
+from collections import deque
+from contextlib import suppress
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import bridge as b
+
+HOST = '127.0.0.1'
+PORT = 18086
+TIMEOUT = 65
+LIMIT = '本次試講額度已用完。'
+SAMPLES = {
+    'tw': '112c69f3a9d1444bcd3de2ace2b788d97dc2a72f4417905c6636da026d839df8',
+    'en': '87493b50a3e44a320891c71de46adb95e21d02ac70265edd4635a497baf66be8',
+}
+REPLAY = {'tw': '海水有鹽分，所以是鹹的。', 'en': 'Blue light scatters more in the air.'}
+
+
+def sample(language):
+    import aifc
+    raw = (HERE.parents[1] / 'tests' / (language + '.aiff')).read_bytes()
+    b.require(hashlib.sha256(raw).hexdigest() == SAMPLES[language])
+    with aifc.open(io.BytesIO(raw), 'rb') as f:
+        b.require((f.getframerate(), f.getsampwidth(), f.getnchannels()) == (16000, 2, 1))
+        data = array.array('h', f.readframes(f.getnframes()))
+        data.byteswap()
+        return data.tobytes()
+
+
+def matches(lang, text):
+    s = ''.join(re.findall(r'[^\W_]+', text.lower()))
+    return bool(re.fullmatch(r'[為为]什[麼么]海水是[鹹咸]的', s)) if lang == 'tw' else s == 'whyistheskyblue'
+
+
+def private(path):
+    st = path.lstat()
+    b.require(st.st_uid == os.geteuid() and st.st_mode & 0o177777 == 0o40700)
+
+
+def claim(directory, mode):
+    """One empty, exclusive slot per accepted turn, shared across restarts."""
+    total = {'selftest': 2, 'serve': 4}[mode]
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private(directory)
+    for n in range(total):
+        try:
+            (directory / (mode + str(n))).touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            continue
+        return True
+    return False
+
+
+def load_asr(root):
+    from funasr import AutoModel
+    from funasr.utils.postprocess_utils import rich_transcription_postprocess
+    import numpy as np
+    path = root / 'model'
+    for name in ('model.pt', 'config.yaml', 'configuration.json', 'am.mvn',
+                 'chn_jpn_yue_eng_ko_spectok.bpe.model'):
+        b.require((path / name).is_file())
+    model = AutoModel(model=str(path), device='cpu', disable_update=True,
+                      disable_pbar=True, trust_remote_code=False)
+
+    def recognize(raw):
+        data = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768
+        b.require(data.std() > .0005)
+        result = model.generate(input=data, cache={}, language='auto', use_itn=True)
+        return rich_transcription_postprocess(result[0]['text']).strip()
+    return recognize
+
+
+def guarded(function):
+    # A cancelled task cannot terminate native CPU inference. Prevent concurrent
+    # access to the same model while that inference finishes.
+    lock = threading.Lock()
+
+    def run(value):
+        if not lock.acquire(blocking=False):
+            raise RuntimeError('Model busy')
+        try:
+            return function(value)
+        finally:
+            lock.release()
+    return run
+
+
+def valid_token(token):
+    return bool(re.fullmatch('[0-9a-f]{64}', token) and len(set(token)) >= 8)
+
+
+def authorized(request, token):
+    headers = request.headers
+    return (request.path == '/voice' and not headers.get_all('Origin')
+            and len(headers.get_all('Authorization')) == 1
+            and secrets.compare_digest(headers['Authorization'].encode(), ('Bearer ' + token).encode()))
+
+
+class Lab:
+    def __init__(self, root, mode, recognize, voice, report=lambda _: None):
+        self.directory = root / '.prime-usage'
+        self.mode = mode
+        self.recognize = guarded(recognize)
+        self.voice = guarded(voice)
+        self.busy = False
+        self.report = report
+
+    async def reply(self, ws, question, history, cancel, language):
+        labels = []
+        if self.mode == 'preflight':
+            chunks = iter([REPLAY[language]])
+        else:
+            chunks = b.app_server.chunks(question, history, cancel=cancel, model=b.MODEL,
+                                         prefix=b.DISCUSSION, on_emotion=labels.append)
+        queue = asyncio.Queue(32)
+
+        async def read():
+            # Drain the time-limited App Server independently of CPU synthesis.
+            parts = b.phrases(chunks)
+            answer = []
+            length = count = 0
+            while (part := await asyncio.to_thread(next, parts, None)) is not None:
+                cancel.check()
+                answer.append(part)
+                length += len(part)
+                b.require(length <= 360)
+                if b.spoken_text(part):
+                    count += 1
+                    b.require(count <= 31 and len(part.strip()) <= 180)
+                    queue.put_nowait(part.strip())
+            b.require(count)
+            queue.put_nowait(None)
+            return ''.join(answer)
+
+        total = 0
+        async with asyncio.TaskGroup() as group:
+            producer = group.create_task(read())
+            while (part := await queue.get()) is not None:
+                if total == 0:
+                    label = labels[0] if labels and labels[0] in b.brain.EMOTIONS else 'neutral'
+                    await b.send(ws, 'emotion', emotion=label)
+                pcm = await asyncio.to_thread(self.voice, part)
+                b.require(type(pcm) is bytes and 3200 <= len(pcm) <= 640000 and len(pcm) % 2 == 0)
+                total += len(pcm)
+                b.require(total <= 1920000 and any(pcm))
+                await b.send(ws, 'caption', text=part)
+                await ws.send(pcm)
+        return producer.result()
+
+    async def session(self, ws):
+        history = deque(maxlen=4)
+        last = 0
+        job = None
+        examples = iter(SAMPLES)
+
+        async def turn(raw):
+            nonlocal last
+            error = b.ERROR
+            stage = 'INPUT'
+            cancel = b.stream.Cancellation()
+            try:
+                async with asyncio.timeout(TIMEOUT):
+                    b.require(isinstance(raw, bytes) and 9600 <= len(raw) <= 384000 and len(raw) % 2 == 0)
+                    language = None
+                    if self.mode != 'serve':
+                        language = next(examples, None)
+                        b.require(language and sample(language) == raw)
+                    if self.mode != 'preflight' and not claim(self.directory, self.mode):
+                        error = LIMIT
+                        raise RuntimeError()
+                    if time.monotonic() - last >= 180:
+                        history.clear()
+                    stage = 'ASR'
+                    question = await asyncio.to_thread(self.recognize, raw)
+                    b.require(isinstance(question, str) and 1 <= len(question) <= 480
+                              and b.spoken_text(question))
+                    if language:
+                        b.require(matches(language, question))
+                    await b.send(ws, 'stt', text=question)
+                    stage = 'REPLY'
+                    answer = await self.reply(ws, question, list(history), cancel, language)
+            except Exception as exc:
+                if self.mode != 'serve':
+                    while isinstance(exc, BaseExceptionGroup):
+                        exc = exc.exceptions[0]
+                    self.report('FAIL ' + stage + ' ' + type(exc).__name__)
+                await b.send(ws, 'error', text=error)
+                await b.send(ws, 'stop')
+            else:
+                await b.send(ws, 'stop')
+                history.append([question, answer])
+                last = time.monotonic()
+            finally:
+                cancel.cancel()
+
+        async def interrupt():
+            if job is not None:
+                job.cancel()
+                with suppress(asyncio.CancelledError):
+                    await job
+
+        try:
+            async for raw in ws:
+                if raw == 'abort':
+                    await interrupt()
+                    job = None
+                    await b.send(ws, 'stop', aborted=True)
+                elif not isinstance(raw, bytes) or job and not job.done():
+                    await ws.close(1008)
+                    break
+                else:
+                    if job:
+                        await job
+                    job = asyncio.create_task(turn(raw))
+        finally:
+            await interrupt()
+            history.clear()
+
+    async def handle(self, ws):
+        if self.busy:
+            await ws.close(1013)
+            return
+        self.busy = True
+        try:
+            await self.session(ws)
+        finally:
+            self.busy = False
+
+
+def listener(lab, token, port=PORT):
+    from websockets.asyncio.server import serve
+    b.require(valid_token(token))
+    logger = logging.getLogger('prime.local')
+    logger.disabled = True
+
+    def auth(conn, request):
+        if not authorized(request, token):
+            return conn.respond(401, 'Unauthorized')
+
+    return serve(lab.handle, HOST, port, process_request=auth, origins=[None],
+                 compression=None, max_size=384000, max_queue=2, logger=logger,
+                 open_timeout=3, close_timeout=1)
+
+
+async def check(port, token, report):
+    from websockets.asyncio.client import connect
+
+    class Local(connect):
+        def process_redirect(self, exc):
+            return exc
+
+    async with Local(f'ws://{HOST}:{port}/voice', proxy=None, compression=None,
+                     additional_headers={'Authorization': 'Bearer ' + token}) as ws:
+        for lang in SAMPLES:
+            raw = sample(lang)
+            t0 = time.monotonic()
+            ms = lambda: round((time.monotonic() - t0) * 1000)
+            await ws.send(raw)
+            async with asyncio.timeout(TIMEOUT + 5):
+                stt = json.loads(await ws.recv())
+                b.require(stt['type'] == 'stt' and matches(lang, stt['text']))
+                asr = ms()
+                b.require(json.loads(await ws.recv())['type'] == 'emotion')
+                size = 0
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event == {'type': 'stop'}:
+                        break
+                    b.require(event['type'] == 'caption' and b.spoken_text(event['text']))
+                    pcm = await ws.recv()
+                    b.require(isinstance(pcm, bytes) and len(pcm) >= 3200 and any(pcm))
+                    if not size:
+                        first = ms()
+                    size += len(pcm)
+                b.require(size)
+                report(f'{lang} ASR_MS={asr} FIRST_PCM_MS={first} TOTAL_MS={ms()} SAMPLES={size//2}')
+
+
+async def main(mode, report):
+    b.require(os.geteuid() and os.getenv('PRIME_LAB_ENABLE') == '1')
+    root = Path.cwd()
+    private(root)
+    token = os.environ.pop('PRIME_LAB_TOKEN', '')
+    if mode != 'serve':
+        token = secrets.token_hex(32)
+    b.require(valid_token(token))
+    os.environ.update(TORCH_FORCE_WEIGHTS_ONLY_LOAD='1', HF_HUB_OFFLINE='1',
+                      MODELSCOPE_OFFLINE='1', SPROUT_BRIEF='1')
+    # Keep third-party cache writes in the private sandbox, while Codex alone
+    # needs its existing service account HOME for the approved ChatGPT session.
+    home = os.environ['HOME']
+    os.environ['HOME'] = str(root)
+    report('ASR_LOAD')
+    from prime_voice import Voice
+    recognize = load_asr(root)
+    report('VOICE_LOAD')
+    voice = Voice(root)
+    os.environ['HOME'] = home
+    lab = Lab(root, mode, recognize, voice, report)
+    async with listener(lab, token):
+        report('READY ' + mode)
+        if mode == 'serve':
+            await asyncio.sleep(1200)
+        else:
+            await check(PORT, token, report)
+        report('DONE ' + mode)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode in ('preflight', 'selftest', 'serve'):
+        modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode)
+    options = parser.parse_args()
+    out = os.dup(1)
+    with open(os.devnull, 'w') as null:
+        os.dup2(null.fileno(), 1)
+        os.dup2(null.fileno(), 2)
+    logging.disable(logging.CRITICAL)
+    os.umask(0o077)
+
+    def report(line):
+        os.write(out, (line + '\n').encode())
+
+    try:
+        asyncio.run(main(options.mode, report))
+    except BaseException as exc:
+        report('STOPPED ' + type(exc).__name__)
+        sys.exit(1)

@@ -1,5 +1,21 @@
 # AI Passport 橘色小芽 8-bit 語音互動
 
+## 電腦語音試講（2026-12-18）
+
+**本次選用 PrimeTTS 欣然女聲，先在電腦試講。** [試講入口](server/open78/prime_lab.py)接受按鍵送出的 0.3 至 12 秒單聲道 16 kHz PCM。自架 SenseVoiceSmall 辨識後，只有文字提問及同一連線最近最多四組完整問答會交給 Codex App Server 的 `gpt-6.1-terra`。回覆按句產生字幕與[欣然語音](server/open78/PRIME.md)，不呼叫其他語音服務。任何一段失敗都會回報錯誤，已播出的內容無法收回。按鍵打斷會取消等待並要求終止這一輪 CLI，已派送的請求仍可能計入用量。中斷的原生推理可能仍在收尾，若忙碌請稍候再問。連線中斷或距上次完成滿 180 秒後再提問會清空短期記憶。已傳完的回覆會記入對話，即使喇叭尚未播完。
+
+### 隔離測試順序
+
+1. 在非 root 專用帳號準備私有暫存目錄（權限 0700）與 Python 3.12 虛擬環境。依 [ASR 環境說明](server/open78/README.md#重現辨識測試)核對來源及模型版本，只用 `model/` 內的 SenseVoiceSmall 檔案。另需 [WebSockets](server/open78/requirements.txt) 和 [PrimeTTS 依賴](server/open78/prime_requirements.txt)。將欣然模型及符號表放在暫存目錄第一層。保留專用帳號既有的 HOME 和 Codex CLI，勿複製登入檔。將 `PROJECT` 指向已驗證的專案絕對路徑。
+2. 先在專案根目錄執行 `python3.12 -IB server/open78/test_prime_lab.py`。測試使用假模型與回環連線，無須憑證。接著切換到私有暫存目錄，執行 `PRIME_LAB_ENABLE=1 python3.12 -IB "$PROJECT/server/open78/prime_lab.py" --preflight`。它會核對中英文範例檔及辨識結果，將固定回答交給真實欣然合成，不呼叫 GPT。
+3. **以下兩種模式都會使用既有 ChatGPT 額度，須先取得授權。** 在同一暫存目錄將上個指令的 `--preflight` 換成 `--selftest`，用相同的兩個範例經本機 WebSocket 呼叫真實 GPT。只報告狀態、耗時及取樣數。首段時間從送出音訊前量至第一段 PCM 抵達，不含麥克風、跨網路及實體播音。成功僅代表收到語音，未判斷回答是否正確或發音是否自然。
+4. 人工試講需以私密方式向 VPS 上兩個程序注入同一個專用的 `PRIME_LAB_TOKEN`（隨機 32 bytes 的 64 位小寫十六進位文字），不得貼到聊天、命令列、網頁或版本庫。將前述模式改為 `--serve`，限單人一次一個連線，監聽 `127.0.0.1:18086/voice` 最多 20 分鐘。同一台 VPS 上用 `python3.12 -IB "$PROJECT/server/open78/prime_client.py"` 啟動[試講網頁服務](server/open78/prime_client.py)，以隱藏輸入提供另一組一次性的 12 位隨機數字 PIN，或只向這個程序注入 `PRIME_LAB_PIN`。
+5. 使用已授權的 SSH 連線，在電腦加入本機轉送選項 `-L 127.0.0.1:18087:127.0.0.1:18087`。用 Chrome 開啟 `http://127.0.0.1:18087/`，輸入 PIN 連線後按「開始說話」，同意使用麥克風後再說話。按「送出」傳送本輪錄音，滿 12 秒會自動送出，收音中切到背景會取消。播放途中可按「打斷」。成功連線一次後 PIN 就會失效。如需重新連線，請用新 PIN 重啟網頁服務。不得對公網開放上述兩個埠。結束後關閉這兩個試講程序與轉送。
+
+網頁測試需安裝 Node.js 24 和上述 WebSockets 套件，先關閉試講程序與轉送，在專案根目錄執行 `python3.12 -IB server/open78/test_prime_client.py`。測試使用模擬麥克風與本機服務。
+
+同一暫存目錄的 `.prime-usage/` 以空檔案保留名額，自測最多兩輪、人工最多四輪。送入符合格式的音訊即占用一輪，失敗與打斷也計入，重啟不重設。這是本次隔離試驗的限制，換目錄或刪檔會失去計數，不可用於續測。此入口未修改既有服務、裝置韌體或 OTA，尚需核對真人試講、端到端延遲與打斷效果。以下保留舊版交接供比對。
+
 ## 兩項選用功能（2026-12-17）
 
 - [VPS 語音連線](firmware/passport3d/README.md)需在準備韌體時指定 `--factory-profile --vps-wss`。此版本只讀取獨立的裝置設定，未設定時無法對話，不會改由小智官方模型回答。預設建置沿用原連線方式。

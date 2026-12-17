@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小芽語音試講</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}
+body{margin:0;padding:20px;background:#f6f2e8;color:#222a27;font:17px/1.6 system-ui,sans-serif;display:grid;min-height:100svh;place-items:center}
+main{width:min(100%,460px);text-align:center}
+header,footer,section{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{font-weight:700;font-size:15px;margin:0 4px 14px}
+small,footer{font-size:13px;color:#595e53}
+article{background:#fffdf6;border:2px solid;border-radius:27px;padding:14px;box-shadow:0 5px #242e2a}
+figure{margin:0;padding:16px;background:#172624;border-radius:16px;color:#ffcd87;position:relative}
+canvas{image-rendering:pixelated;width:min(192px,40vw);display:block;margin:auto}
+figcaption{font-weight:650;letter-spacing:1px}
+progress{accent-color:#ffac45;width:100%;height:8px}
+dl{text-align:left;padding:0 9px;overflow-wrap:anywhere;margin:18px 0}
+dt{font-size:13px;font-weight:700;color:#826343}
+dd{margin:2px 0 14px;line-height:1.5}
+section{margin:8px 4px 6px}
+input,button{font:inherit;border:2px solid;border-radius:14px;padding:12px;min-width:0;color:inherit}
+input{flex:1;width:50%;background:white}
+button{font-weight:700;background:#ffac45;cursor:pointer;flex:1}
+button:disabled{opacity:.55;cursor:default}
+#cancel{background:#fffdf6;flex:0 0 25%}
+footer{margin-top:20px;text-align:left}
+</style>
+<main>
+<header>小芽語音試講 <small>欣然　／　中英對話</small></header>
+<article>
+<figure>
+<canvas width="32" height="32" aria-label="橘色小芽"></canvas>
+<figcaption id="status" role="status">請輸入本次試講 PIN</figcaption>
+<progress max="12" value="0" hidden aria-label="已錄音秒數"></progress>
+</figure>
+<dl aria-live="polite">
+<dt>你</dt><dd id="question">試著問我「為什麼天空是藍色的？」</dd>
+<dt>小芽</dt><dd id="answer">按「開始說話」後再開口。說完按「送出」，最長 12 秒會自動送出。</dd>
+</dl>
+<section>
+<input id="pin" aria-label="試講 PIN" type="password" inputmode="numeric" maxlength="12" autocomplete="off" placeholder="12 位數 PIN">
+<button id="action">連線</button><button id="cancel" hidden>取消</button>
+</section>
+</article>
+<footer>最多試講四輪。錄音送往你的 VPS 辨識，辨識文字與近期問答交給 GPT。切到背景會取消收音。離開此頁後需新的 PIN。</footer>
+</main>
+<script nonce="__NONCE__">
+'use strict'
+const art=__SPRITES__
+const names='neutral happy laughing funny sad angry crying loving embarrassed surprised shocked thinking winking cool relaxed delicious kissy confident sleepy silly confused'.split(' ')
+const $=s=>document.querySelector(s)
+const pin=$('#pin'), action=$('#action'), cancel=$('#cancel'), bar=$('progress'), graphics=$('canvas').getContext('2d')
+let phase='login', frame=0, face=0, socket, context, worklet, recording, timeout
+let pending=false, playing=new Set(), until=0, failure='', caption='', hasAudio=false
+function draw(){
+  const mode=phase==='record'?21:phase==='wait'?11:phase==='play'?22:face
+  const rows=art[mode*16+(matchMedia('(prefers-reduced-motion: reduce)').matches?0:frame++%16)]
+  graphics.clearRect(0,0,32,32)
+  graphics.fillStyle='#ffa22b'
+  rows.forEach((row,y)=>{for(let x=0;x<32;x++)if(row>>>x&1)graphics.fillRect(x,y,1,1)})
+}
+draw()
+setInterval(draw,125)
+function show(state,msg){
+  phase=state
+  $('#status').textContent=msg
+  action.textContent=({login:'連線',link:'連線中',idle:'開始說話',mic:'取消',record:'送出',wait:'打斷',play:'打斷',abort:'正在停止',done:'已結束'})[state]
+  action.disabled=['link','abort','done'].includes(state)
+  pin.hidden=state!=='login'
+  cancel.hidden=bar.hidden=state!=='record'
+  draw()
+}
+function release(){
+  const r=recording
+  recording=null
+  if(!r)return
+  clearTimeout(r.timer)
+  r.stream?.getTracks().forEach(t=>t.stop())
+  r.input?.disconnect()
+  if(r.node){r.node.port.onmessage=null;r.node.disconnect()}
+}
+function silence(){
+  for(const src of playing){src.onended=null;src.stop();src.disconnect()}
+  playing.clear()
+  until=0
+}
+function end(msg){
+  clearTimeout(timeout)
+  release()
+  silence()
+  socket?.close()
+  socket=null
+  context?.close()
+  show('done',msg)
+}
+function link(){
+  if(!/^[0-9]{12}$/.test(pin.value)){show('login','請輸入 12 位數字');return}
+  show('link','正在連線')
+  const ws=socket=new WebSocket('ws://'+location.host+'/voice')
+  ws.binaryType='arraybuffer'
+  ws.onopen=()=>{if(ws===socket){ws.send(pin.value);pin.value=''}}
+  ws.onclose=e=>{
+    if(ws!==socket)return
+    socket=null
+    pin.value=''
+    if(phase==='link'&&e.code===4003)show('login','PIN 錯誤，請重試')
+    else if(phase==='link'&&e.code!==4001)show('login','無法連線，請檢查試講服務')
+    else end('連線已結束，請重新取得試講 PIN')
+  }
+  ws.onmessage=e=>{if(ws===socket)try{receive(e.data)}catch{end('回覆異常，已停止')}}
+}
+function complete(){
+  if(!pending&&!playing.size){
+    clearTimeout(timeout)
+    show('idle',failure||(!hasAudio?'沒有收到語音':'可以繼續問我'))
+  }
+}
+function receive(packet){
+  const msg=typeof packet==='string'?JSON.parse(packet):null
+  if(phase==='link'&&msg?.type==='ready'){show('idle','準備好了');return}
+  if(phase==='abort'){
+    if(msg?.type==='stop'&&msg.aborted===true){
+      clearTimeout(timeout)
+      pending=false
+      show('idle','已打斷')
+    }
+    return
+  }
+  if(!pending)throw Error()
+  if(msg?.type==='stop'){
+    pending=false
+    complete()
+  }else if(msg?.type==='error'){
+    silence()
+    failure=msg.text
+    $('#answer').textContent=failure
+  }else if(!failure){
+    if(msg?.type==='stt'){
+      $('#question').textContent=msg.text
+      show('wait','讓我想一下')
+    }else if(msg?.type==='emotion'){
+      face=Math.max(0,names.indexOf(msg.emotion))
+    }else if(msg?.type==='caption'){
+      caption+=msg.text
+      $('#answer').textContent=caption
+    }else if(packet instanceof ArrayBuffer && caption && packet.byteLength && !(packet.byteLength%2)){
+      const samples=new Int16Array(packet), buffer=context.createBuffer(1,samples.length,16000)
+      buffer.copyToChannel(Float32Array.from(samples,s=>s/32768),0)
+      const src=context.createBufferSource()
+      src.buffer=buffer
+      src.connect(context.destination)
+      playing.add(src)
+      src.onended=()=>{src.disconnect();playing.delete(src);complete()}
+      until=Math.max(until,context.currentTime)
+      src.start(until)
+      until+=buffer.duration
+      hasAudio=true
+      show('play','小芽正在說話')
+    }else throw Error()
+  }
+}
+function interrupt(){
+  if(phase==='mic'||phase==='record'){
+    release()
+    show('idle','已取消，沒有送出錄音')
+  }else if(phase==='wait'||phase==='play'){
+    silence()
+    face=0
+    if(!pending){clearTimeout(timeout);show('idle','已停止播放');return}
+    show('abort','正在打斷')
+    socket.send('abort')
+    clearTimeout(timeout)
+    timeout=setTimeout(()=>end('停止逾時，已中斷連線'),8000)
+  }
+}
+function finish(){
+  const r=recording
+  if(!r||phase!=='record')return
+  release()
+  if(r.n<4800||r.peak<.002){show('idle','沒聽清楚，請再說一次');return}
+  pending=true
+  failure=caption=''
+  hasAudio=false
+  $('#question').textContent='…'
+  $('#answer').textContent='…'
+  show('wait','正在辨識')
+  socket.send(r.samples.slice(0,r.n))
+  timeout=setTimeout(()=>end('等候逾時，已中斷連線'),140000)
+}
+async function listen(){
+  const r=recording={samples:new Int16Array(192000),n:0,peak:0}
+  face=0
+  show('mic','請允許使用麥克風')
+  try{
+    if(!context){
+      context=new AudioContext({sampleRate:16000})
+      const code='class Mic extends AudioWorkletProcessor {process(i){if(i[0]?.length)this.port.postMessage(i[0][0]);return true}} registerProcessor("mic",Mic)'
+      const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}))
+      worklet=context.audioWorklet.addModule(url).finally(()=>URL.revokeObjectURL(url))
+    }
+    await Promise.all([context.resume(),worklet])
+    if(recording!==r)return
+    if(context.sampleRate!==16000||context.state!=='running')throw Error()
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true}})
+    if(recording!==r){stream.getTracks().forEach(t=>t.stop());return}
+    r.stream=stream
+    r.input=context.createMediaStreamSource(stream)
+    r.node=new AudioWorkletNode(context,'mic')
+    r.node.port.onmessage=({data})=>{
+      if(recording!==r)return
+      for(const sample of data){
+        r.peak=Math.max(r.peak,Math.abs(sample))
+        r.samples[r.n++]=Math.round(32767*Math.max(-1,Math.min(1,sample)))
+        if(r.n===r.samples.length){finish();return}
+      }
+      bar.value=r.n/16000
+    }
+    r.input.connect(r.node).connect(context.destination)
+    r.timer=setTimeout(finish,12000)
+    bar.value=0
+    show('record','我在聽，說完請按送出')
+  }catch{
+    if(recording===r){
+      release()
+      context?.close()
+      context=null
+      show('idle','收音失敗，請檢查麥克風權限並使用 Chrome')
+    }
+  }
+}
+action.onclick=()=>{
+  if(phase==='login')link()
+  else if(phase==='idle')listen()
+  else if(phase==='record')finish()
+  else interrupt()
+}
+pin.onkeydown=e=>{if(e.key==='Enter'&&phase==='login')link()}
+cancel.onclick=interrupt
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&recording)interrupt()})
+window.addEventListener('pagehide',()=>end('試講已結束'))
+</script>
+</html>
