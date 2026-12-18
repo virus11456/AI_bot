@@ -1,9 +1,21 @@
-"""Optional voice route for a fresh factory export. No configuration writes."""
+"""Optional voice route for a fresh factory export. Opt-in USB pairing before networking."""
 import hashlib
 from pathlib import Path
 
 APP = "main/application.cc"
 WS = "main/protocols/websocket_protocol.cc"
+BOOT = "main/main.cc"
+CMAKE = "main/CMakeLists.txt"
+FACTORY_BOOT = "ba12a78d39cfb15ac722e700be9ed1f81f071604"
+BUILDS = {"d60f52e3cea98892a48bef5744c3e277266f0c19",
+          "6a8c1079fe2aed471f9fb62db2a7373e61128756"}
+BOOT_EDITS = [
+    (11, 10, '#include "protocols/passport_pair.h"\n'),
+    (18, 17, '    if (passport::PairAtBoot()) return;\n'),
+]
+BUILD_EDITS = [
+    (310, 309, '                        esp_adc esp_timer esp_hw_support esp_driver_usb_serial_jtag bootloader_support nvs_flash\n'),
+]
 # Exact application blobs after factory and factory + wake, respectively.
 APPS = {"d0844740d596e5fc2de143125e321ae12dc66fb0",
         "a95d5b1a65f70e0ab0410f17643c0789049d36a3"}
@@ -41,7 +53,10 @@ WS_EDITS = [
 
 def apply_vps(out):
     pending = {}
-    for name, allowed, edits in [(APP, APPS, APP_EDITS), (WS, {SOCKET}, WS_EDITS)]:
+    for name, allowed, edits in [
+        (APP, APPS, APP_EDITS), (WS, {SOCKET}, WS_EDITS),
+        (BOOT, {FACTORY_BOOT}, BOOT_EDITS), (CMAKE, BUILDS, BUILD_EDITS),
+    ]:
         path = out / name
         if path.resolve() != out.resolve() / name or not path.is_file():
             raise ValueError(f"Expected regular file: {name}")
@@ -52,8 +67,8 @@ def apply_vps(out):
         for first, last, replacement in reversed(edits):
             lines[first - 1:last] = [replacement]
         pending[path] = "".join(lines)
-    header = Path(__file__).with_name("passport_vps.h")
-    with (out / WS).with_name(header.name).open("xb") as dest:
-        dest.write(header.read_bytes())
+    for name in ("passport_vps.h", "passport_pair.h"):
+        with (out / WS).with_name(name).open("xb") as dest:
+            dest.write(Path(__file__).with_name(name).read_bytes())
     for path, text in pending.items():
         path.write_text(text, encoding="utf-8")

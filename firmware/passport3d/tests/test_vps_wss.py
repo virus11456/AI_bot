@@ -19,7 +19,7 @@ NVS = r"""
 #include <cstring>
 #include <string>
 using nvs_handle_t = unsigned;
-constexpr int NVS_READONLY = 1, ESP_OK = 0;
+constexpr int NVS_READONLY = 1, ESP_OK = 0, ESP_ERR_NVS_NOT_FOUND = -2;
 static std::string endpoint, credential;
 static int opens = 0, closes = 0;
 static bool available = true;
@@ -29,6 +29,10 @@ int nvs_open(const char* name, int mode, unsigned* handle) {
     *handle = 7;
     ++opens;
     return 0;
+}
+int nvs_get_blob(unsigned handle, const char* key, void*, size_t*) {
+    assert(handle == 7 && !strcmp(key, "route_v1"));
+    return ESP_ERR_NVS_NOT_FOUND;
 }
 int nvs_get_str(unsigned handle, const char* key, char* out, size_t* n) {
     assert(handle == 7 && (!strcmp(key, "token") || !strcmp(key, "url")));
@@ -152,6 +156,12 @@ class RouteTest(unittest.TestCase):
                 self.assertEqual(app.read_bytes(), original)
                 ws.write_bytes(raw)
                 vps.apply_vps(root)
+                boot = (root / vps.BOOT).read_text()
+                self.assertLess(boot.index("nvs_flash_init()"), boot.index("PairAtBoot()"))
+                self.assertLess(boot.index("PairAtBoot()"), boot.index("app.Initialize()"))
+                self.assertIn("if (passport::PairAtBoot()) return;", boot)
+                self.assertTrue((ws.parent / "passport_pair.h").is_file())
+                self.assertIn("esp_driver_usb_serial_jtag", (root / vps.CMAKE).read_text())
                 self.assertEqual((root / "main/ota.cc").read_bytes(), ota)
                 self.assertIn("ota_->CheckVersion()", app.read_text())
                 self.assertIn("ota_->Activate()", app.read_text())

@@ -47,9 +47,30 @@ inline bool ValidVpsToken(const std::string& token) {
     return distinct >= 8;
 }
 
+// One NVS entry binds the two values. A damaged new entry must never
+// resurrect a legacy credential or combine fields from different pairings.
+inline bool SplitVpsRoute(const std::string& record, std::string& url, std::string& token) {
+    const auto pos = record.find(' ');
+    if (pos == std::string::npos) return false;
+    auto host = record.substr(0, pos);
+    auto secret = record.substr(pos + 1);
+    if (!ValidVpsUrl(host) || !ValidVpsToken(secret)) return false;
+    url = host;
+    token = secret;
+    return true;
+}
+
 inline bool ReadVpsRoute(std::string& url, std::string& token) {
     nvs_handle_t handle;
     if (nvs_open("sprout_vps", NVS_READONLY, &handle) != ESP_OK) return false;
+    char record[271 + 1 + 64] = {};
+    size_t len = sizeof(record);
+    const auto rc = nvs_get_blob(handle, "route_v1", record, &len);
+    if (rc != ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(handle);
+        return rc == ESP_OK && len && len <= sizeof(record) &&
+               SplitVpsRoute(std::string(record, len), url, token);
+    }
     char host[272] = {}, secret[65] = {};
     size_t n = sizeof(host), m = sizeof(secret);
     const bool ok = nvs_get_str(handle, "url", host, &n) == ESP_OK &&
