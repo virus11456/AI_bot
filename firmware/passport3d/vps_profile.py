@@ -23,7 +23,18 @@ SOCKET = "a3f586e1c9d0f5dde7aedc5b77a9694890d8a4db"
 
 # Inclusive, one-based ranges. Wake hooks begin after the last application edit.
 APP_EDITS = [
+    (20, 19, '#include <mutex>\nstatic std::mutex passport_playback_mutex;\n'),
     (475, 482, "    protocol_ = std::make_unique<WebsocketProtocol>();\n"),
+    # Serialize the network callback with OK on the main task. A late
+    # packet cannot enter the decode queue between abort and the next start.
+    (492, 492, """        std::lock_guard<std::mutex> guard(passport_playback_mutex);
+        if (!aborted_ && GetDeviceState() == kDeviceStateSpeaking) {
+"""),
+    (563, 563, """                    {
+                        std::lock_guard<std::mutex> guard(passport_playback_mutex);
+                        aborted_ = false;
+                    }
+"""),
     (584, 584, ""),  # no raw reply or transcription on the serial port
     (600, 600, ""),
 ]
@@ -63,6 +74,17 @@ def apply_vps(out):
         raw = path.read_bytes()
         if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() not in allowed:
             raise ValueError(f"Unexpected VPS profile source: {name}")
+        if name == APP:
+            # The wake overlay inserts nine lines before AbortSpeaking.
+            line = 1112 if raw.splitlines()[1111].strip() == b"aborted_ = true;" else 1121
+            if raw.splitlines()[line - 1].strip() != b"aborted_ = true;":
+                raise ValueError("Unexpected abort hook")
+            edits = edits + [(line, line, """    {
+        std::lock_guard<std::mutex> guard(passport_playback_mutex);
+        aborted_ = true;
+    }
+    audio_service_.ResetDecoder();
+""")]
         lines = raw.decode().splitlines(keepends=True)
         for first, last, replacement in reversed(edits):
             lines[first - 1:last] = [replacement]

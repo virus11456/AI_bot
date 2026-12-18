@@ -1,0 +1,145 @@
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#define ESP_LOGI(tag, ...) ((void)sizeof(wake_word_for_log(__VA_ARGS__)))
+template<class... Args> int wake_word_for_log(Args...) {return 0;}
+#define ESP_LOGE(...) ((void)0)
+#define CONFIG_SEND_WAKE_WORD_DATA 0
+// Single-threaded scope probe for the exported std::lock_guard instances.
+// Fail deterministically if any of the three sections uses a different mutex.
+struct PlaybackProbe {
+    std::mutex mutex;
+    bool held = false;
+    void lock() { assert(!held); mutex.lock(); held = true; }
+    void unlock() { assert(held); held = false; mutex.unlock(); }
+};
+@LOCK@
+struct CheckedAbort {
+    bool value = false;
+    operator bool() const { assert(passport_playback_mutex.held); return value; }
+    void operator=(bool v) { assert(passport_playback_mutex.held); value = v; }
+};
+using AudioStreamPacket = int;
+constexpr int MAX_DECODE_PACKETS_IN_QUEUE = 10;
+void esp_opus_dec_reset(void*) {}
+struct AudioService {
+    std::mutex audio_queue_mutex_, decoder_mutex_;
+    std::condition_variable audio_queue_cv_;
+    std::atomic<bool> service_stopped_{false};
+    bool playback_drained_notified_=false, decode_in_flight_=false, output_in_flight_=false;
+    uint32_t playback_generation_=0;
+    void* opus_decoder_ = nullptr;
+    struct { std::function<void()> on_playback_drained; } callbacks_;
+    std::deque<std::unique_ptr<int>> audio_decode_queue_;
+    std::deque<int> audio_playback_queue_, audio_testing_queue_, timestamp_queue_;
+    bool PushPacketToDecodeQueue(std::unique_ptr<int>, bool wait=false);
+    bool IsPlaybackIdle();
+    bool IsPlaybackDrainedLocked() const;
+    bool MarkPlaybackDrainedLocked();
+    void ResetDecoder();
+    void EnableAudioTesting(bool) {}
+    void EnableWakeWordDetection(bool) {}
+    void ReleaseWakeWordResources() {}
+    void finish(uint32_t generation, int task) {
+        bool decoded = true;
+        if (decoded && generation @FINISH@
+        decode_in_flight_ = false;
+    }
+};
+@QUEUE@
+enum State { kDeviceStateIdle, kDeviceStateSpeaking, kDeviceStateListening, kDeviceStateConnecting,
+             kDeviceStateNotifying, kDeviceStateActivating, kDeviceStateAudioTesting, kDeviceStateWifiConfiguring };
+enum ListeningMode { kListeningModeManualStop, kListeningModeAutoStop };
+enum AbortReason { kAbortReasonNone };
+enum class PowerSaveLevel { PERFORMANCE, LOW_POWER };
+struct Board {
+    static Board& GetInstance() { static Board board; return board; }
+    void SetPowerSaveLevel(PowerSaveLevel) {}
+    Board* GetDisplay() { return this; }
+    void SetChatMessage(const char*,const char*) {}
+};
+struct Protocol {
+    bool opened=false, available=false;
+    int stops=0, aborts=0;
+    bool IsAudioChannelOpened() { return opened; }
+    bool OpenAudioChannel() { opened=available; return opened; }
+    void CloseAudioChannel() { opened=false; }
+    void SendStopListening() { ++stops; }
+    void SendAbortSpeaking(AbortReason) { assert(!passport_playback_mutex.held); ++aborts; }
+};
+struct Application {
+    State state_ = kDeviceStateIdle;
+    ListeningMode listening_mode_=kListeningModeAutoStop;
+    Protocol p;
+    Protocol* protocol_=&p;
+    AudioService audio_service_;
+    CheckedAbort aborted_;
+    bool play_popup_on_listening_=false;
+    State GetDeviceState() const {return state_;}
+    void SetDeviceState(State s) {assert(!passport_playback_mutex.held); state_=s;}
+    void StopNotification() {}
+    void Schedule(std::function<void()> fn) {fn();}
+    ListeningMode GetDefaultListeningMode() {return kListeningModeAutoStop;}
+    void HandleToggleChatEvent();
+    void ContinueOpenAudioChannel(ListeningMode);
+    void HandleStartListeningEvent();
+    void HandleStopListeningEvent();
+    void ContinueWakeWordInvoke(const std::string&);
+    void AbortSpeaking(AbortReason);
+    void SetListeningMode(ListeningMode);
+    void receive(std::unique_ptr<int> packet) {@INCOMING@}
+    void close() {auto& board=Board::GetInstance(); @CLOSE@}
+    void start() {@START@}
+    void stop() {@STOP@}
+};
+@APP@
+int main() {
+    Application a;
+    auto& q = a.audio_service_;
+    a.HandleToggleChatEvent();
+    assert(a.state_ == kDeviceStateIdle);
+    a.state_=kDeviceStateConnecting;
+    a.ContinueWakeWordInvoke("test");
+    assert(a.state_ == kDeviceStateIdle);
+    a.p.available=true;
+    a.state_=kDeviceStateConnecting;
+    a.ContinueWakeWordInvoke("test");
+    assert(a.state_==kDeviceStateListening && a.play_popup_on_listening_);
+    a.close();
+    assert(a.state_==kDeviceStateIdle);
+    a.HandleStartListeningEvent();
+    assert(a.listening_mode_==kListeningModeManualStop && a.state_==kDeviceStateListening);
+    a.HandleStopListeningEvent();
+    assert(a.p.stops==1 && a.state_==kDeviceStateIdle);
+    a.start(); a.stop();
+    assert(a.state_==kDeviceStateIdle);
+    a.HandleToggleChatEvent();
+    assert(a.listening_mode_==kListeningModeAutoStop && a.state_==kDeviceStateListening);
+    a.start();
+    a.receive(std::make_unique<int>(1));
+    q.audio_playback_queue_.push_back(2);
+    q.decode_in_flight_=true;
+    auto previous=q.playback_generation_;
+    q.output_in_flight_=true;
+    a.HandleToggleChatEvent();
+    assert(a.p.aborts==1);
+    assert(q.audio_decode_queue_.empty() && q.audio_playback_queue_.empty());
+    assert(!q.IsPlaybackIdle()); // An already submitted output buffer cannot be recalled.
+    q.finish(previous,3);
+    q.output_in_flight_=false;
+    assert(q.IsPlaybackIdle());
+    a.receive(std::make_unique<int>(4)); // Network packet before remote STOP.
+    assert(q.IsPlaybackIdle());
+    a.stop();
+    assert(a.state_==kDeviceStateListening);
+    a.start();
+    a.receive(std::make_unique<int>(5));
+    a.stop(); // a normal stop must not discard the tail
+    assert(a.state_==kDeviceStateListening && q.audio_decode_queue_.size()==1 &&
+           *q.audio_decode_queue_.front()==5);
+}

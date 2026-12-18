@@ -169,7 +169,7 @@ class Gateway(lab.Lab):
             await b.send(ws, 'tts', session_id=sid, state=state, **kwargs)
 
         async def turn(queue, mode):
-            nonlocal incoming, last
+            nonlocal incoming, last, setup
             started = False
             error = b.ERROR
             pending = None
@@ -199,7 +199,15 @@ class Gateway(lab.Lab):
                     history.clear()
                 async with asyncio.timeout(lab.TIMEOUT):
                     if setup is not None:
-                        await asyncio.shield(setup)
+                        # Consume a failed warm-up only once. The resident drops
+                        # failed processes and starts fresh for a new utterance.
+                        # Keep an in-flight warm-up when this turn is interrupted.
+                        try:
+                            await asyncio.shield(setup)
+                        except Exception:
+                            if setup.done():
+                                setup = None
+                            raise
                     with codec(RATE, encode=True) as encode:
                         output = Playback(ws, sid, encode)
                         async with asyncio.TaskGroup() as group:
