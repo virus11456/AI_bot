@@ -68,6 +68,7 @@ jobs:
             suffix: '-wake-word'
           - profile: vps-wss
             flag: '--wake-word'
+            suffix: '-vps-wss-wake-word'
     env:
       WAKE_FLAG: ${{ matrix.flag }}
       PASSPORT_PROFILE: ${{ matrix.profile }}
@@ -142,15 +143,19 @@ jobs:
           source "$IDF_PATH/export.sh"
           python scripts/build.py folotoy/ai-passport --name ai-passport --language zh-TW
           test -s build/merged-binary.bin
-          if [[ "$PASSPORT_PROFILE" == vps-wss ]]; then
-            python -B ../project/firmware/passport3d/verify_factory.py --wake-word
-            exit $?
-          fi
           out="$GITHUB_WORKSPACE/firmware-artifact"
           mkdir "$out"
           printf '%s\n' "禁止刷入。僅供開發檢查，未驗證開機、資料保留或還原。" \
             "DO NOT FLASH. Untested app only. Source: $GITHUB_SHA" > "$out/WARNING.txt"
           python -B ../project/firmware/passport3d/verify_factory.py ${WAKE_FLAG:+"$WAKE_FLAG"} >> "$out/WARNING.txt"
+          if [[ "$PASSPORT_PROFILE" == vps-wss ]]; then
+            test "$WAKE_FLAG" = "--wake-word"
+            cmp ../project/firmware/passport3d/passport_vps.h main/protocols/passport_vps.h
+            grep -Fq 'passport::ReadVpsRoute(url, token)' main/protocols/websocket_protocol.cc
+            grep -aFq 'sprout_vps' build/xiaozhi.bin
+            grep -Fq '/xiaozhi/v1/' main/protocols/passport_vps.h
+            printf '%s\n' 'VPS WSS v1 + wake-word | sprout_vps | 裝置端須另設網址與專用憑證。尚未驗證實機連線。' >> "$out/WARNING.txt"
+          fi
           cat "$out/WARNING.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           cp build/xiaozhi.bin "$out/app-only-untested.bin"
           cmp build/xiaozhi.bin "$out/app-only-untested.bin"
@@ -158,7 +163,6 @@ jobs:
           sha256sum app-only-untested.bin > SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.profile != 'vps-wss'
         with:
           name: AI-Passport-橘色小芽-8-bit${{ matrix.suffix }}-app-only-untested-${{ github.sha }}
           path: |
